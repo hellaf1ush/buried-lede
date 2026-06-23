@@ -4,6 +4,7 @@ import { proxyAvailable } from "../proxy-client";
 import { getCachedTranscript, putCachedTranscript } from "./cache";
 import { fetchTimedTextListTranscript } from "./strategies/timedtext-list";
 import { fetchWatchCaptionTracksTranscript } from "./strategies/watch-caption-tracks";
+import { fetchProxyWatchCaptionTracksTranscript } from "./strategies/proxy-watch-caption-tracks";
 import { fixtureTranscript } from "./strategies/fixture";
 import type { CaptionMode, TranscriptResult } from "./types";
 import { parseVideoId } from "./video-id";
@@ -22,15 +23,27 @@ export async function resolveTranscript(
     if (!proxyAvailable(env)) {
       throw new AppError("proxy_unavailable", "代理未配置，请先设置 Webshare Worker secrets。");
     }
-    throw new AppError("proxy_failed", "代理字幕抓取尚未启用。");
+    return fetchProxyWatchCaptionTracksTranscript(videoId, env);
   }
 
   const cached = await getCachedTranscript(env, videoId);
   if (cached) return cached;
 
-  const transcript = await resolveDirectTranscript(videoId);
+  const transcript = await resolveAutoOrDirectTranscript(videoId, mode, env);
   await putCachedTranscript(env, transcript);
   return transcript;
+}
+
+async function resolveAutoOrDirectTranscript(videoId: string, mode: CaptionMode, env: Env): Promise<TranscriptResult> {
+  try {
+    return await resolveDirectTranscript(videoId);
+  } catch (error) {
+    const appError = toAppError(error);
+    if (mode === "auto" && proxyAvailable(env) && canRecoverWithProxy(appError)) {
+      return fetchProxyWatchCaptionTracksTranscript(videoId, env);
+    }
+    throw appError;
+  }
 }
 
 async function resolveDirectTranscript(videoId: string): Promise<TranscriptResult> {
@@ -51,4 +64,8 @@ async function resolveDirectTranscript(videoId: string): Promise<TranscriptResul
 
 function canTryNextDirectStrategy(error: AppError): boolean {
   return error.code === "no_caption" || error.code === "parse_failed";
+}
+
+function canRecoverWithProxy(error: AppError): boolean {
+  return error.code === "captcha_or_blocked" || error.code === "region_limited" || error.code === "stream_interrupted";
 }
