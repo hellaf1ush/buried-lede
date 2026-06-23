@@ -3,6 +3,7 @@ import type { FiveWOneH } from "../schemas/five-w-one-h";
 import type { GenerationRequirements } from "../schemas/generation-requirements";
 import { AppError } from "../utils/errors";
 import type { TranscriptResult } from "./transcript";
+import { transcriptSourceLabel } from "./transcript";
 
 export type ArticleInput = {
   transcript: TranscriptResult;
@@ -129,7 +130,7 @@ function buildArticlePrompt(input: ArticleInput): string {
 }
 
 async function* mockArticle(input: ArticleInput): AsyncGenerator<string> {
-  const sourceNote = `字幕来源：${input.transcript.source}，目标读者：${input.requirements.audience}`;
+  const sourceNote = `字幕来源：${transcriptSourceLabel(input.transcript.source)}，目标读者：${input.requirements.audience}`;
   const chunks = [
     "# 对话安德森：AI 革命的万亿美金之问\n\n",
     `${sourceNote}。\n\n`,

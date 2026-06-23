@@ -6,6 +6,7 @@ import { assertRateLimit } from "../services/rate-limit";
 import { normalizeRequirements } from "../services/requirement-normalizer";
 import { parseSections } from "../services/section-parser";
 import type { CaptionMode } from "../services/transcript";
+import { transcriptSourceLabel } from "../services/transcript";
 import { resolveTranscript } from "../services/youtube";
 import { createJobId } from "../utils/ids";
 import { createStreamEventWriter } from "../utils/ndjson";
@@ -63,7 +64,7 @@ generateRoutes.post("/generate", async (c) => {
           generationRequest,
           normalizedRequirements,
           captionMode,
-          transcriptSource: transcript.source
+          transcriptSource: transcriptSourceLabel(transcript.source)
         });
         jobCreated = true;
 
