@@ -1,6 +1,7 @@
 import type { Env } from "../../env";
 import { AppError, toAppError } from "../../utils/errors";
 import { proxyAvailable } from "../proxy-client";
+import { getCachedTranscript, putCachedTranscript } from "./cache";
 import { fetchTimedTextListTranscript } from "./strategies/timedtext-list";
 import { fetchWatchCaptionTracksTranscript } from "./strategies/watch-caption-tracks";
 import { fixtureTranscript } from "./strategies/fixture";
@@ -24,7 +25,12 @@ export async function resolveTranscript(
     throw new AppError("proxy_failed", "代理字幕抓取尚未启用。");
   }
 
-  return resolveDirectTranscript(videoId);
+  const cached = await getCachedTranscript(env, videoId);
+  if (cached) return cached;
+
+  const transcript = await resolveDirectTranscript(videoId);
+  await putCachedTranscript(env, transcript);
+  return transcript;
 }
 
 async function resolveDirectTranscript(videoId: string): Promise<TranscriptResult> {
