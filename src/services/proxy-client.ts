@@ -206,7 +206,50 @@ function responseFromRawHttp(raw: Uint8Array): Response {
     headers.set(line.slice(0, separator), line.slice(separator + 1).trim());
   }
 
-  return new Response(raw.slice(headerEnd + marker.length), { status, headers });
+  const encodedBody = raw.slice(headerEnd + marker.length);
+  const body = headers.get("transfer-encoding")?.toLowerCase().includes("chunked")
+    ? decodeChunkedBody(encodedBody)
+    : encodedBody;
+  headers.delete("transfer-encoding");
+  headers.delete("content-length");
+
+  return new Response(toArrayBuffer(body), { status, headers });
+}
+
+function toArrayBuffer(value: Uint8Array): ArrayBuffer {
+  return value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength) as ArrayBuffer;
+}
+
+function decodeChunkedBody(body: Uint8Array): Uint8Array {
+  const chunks: Uint8Array[] = [];
+  let offset = 0;
+  let total = 0;
+
+  while (offset < body.length) {
+    const lineEnd = indexOfBytes(body.slice(offset), new TextEncoder().encode("\r\n"));
+    if (lineEnd === -1) break;
+
+    const sizeLine = new TextDecoder().decode(body.slice(offset, offset + lineEnd)).split(";")[0].trim();
+    const size = Number.parseInt(sizeLine, 16);
+    if (!Number.isFinite(size) || size < 0) throw new AppError("proxy_failed", "代理 chunked 响应格式无效。");
+    offset += lineEnd + 2;
+
+    if (size === 0) break;
+    if (offset + size > body.length) throw new AppError("proxy_failed", "代理 chunked 响应不完整。");
+
+    const chunk = body.slice(offset, offset + size);
+    chunks.push(chunk);
+    total += chunk.byteLength;
+    offset += size + 2;
+  }
+
+  const decoded = new Uint8Array(total);
+  let outputOffset = 0;
+  for (const chunk of chunks) {
+    decoded.set(chunk, outputOffset);
+    outputOffset += chunk.byteLength;
+  }
+  return decoded;
 }
 
 function indexOfBytes(haystack: Uint8Array, needle: Uint8Array): number {
