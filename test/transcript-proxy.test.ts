@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fetchViaWebshareProxy } from "../src/services/proxy-client";
+import { fetchViaWebshareProxy, proxyCandidates } from "../src/services/proxy-client";
 import { resolveTranscript } from "../src/services/transcript";
 
 afterEach(() => {
@@ -24,6 +24,19 @@ describe("transcript proxy support", () => {
     await expect(fetchViaWebshareProxy("https://example.com/", env)).rejects.toMatchObject({
       code: "invalid_request"
     });
+  });
+
+  it("uses the configured default proxy before pool entries", () => {
+    const candidates = proxyCandidates({
+      WEBSHARE_PROXY_HOST: "seattle.example.com",
+      WEBSHARE_PROXY_PORT: "6014",
+      WEBSHARE_USERNAME: "user",
+      WEBSHARE_PASSWORD: "pass",
+      WEBSHARE_PROXY_POOL: "london,london.example.com,6754,user,pass|tokyo,tokyo.example.com,6185,user,pass"
+    } as CloudflareBindings);
+
+    expect(candidates.map((candidate) => candidate.label)).toEqual(["default", "london", "tokyo"]);
+    expect(candidates[0]).toMatchObject({ host: "seattle.example.com", port: "6014" });
   });
 
   it("auto mode falls back to proxy when direct is blocked and proxy is configured", async () => {

@@ -10,5 +10,6 @@ interface CloudflareBindings {
   WEBSHARE_PROXY_PORT?: string;
   WEBSHARE_USERNAME?: string;
   WEBSHARE_PASSWORD?: string;
+  WEBSHARE_PROXY_POOL?: string;
   GEMINI_MODE?: string;
 }

@@ -1,17 +1,43 @@
 import type { Env } from "../env";
 import { AppError } from "../utils/errors";
 
+type WebshareProxyCandidate = {
+  label: string;
+  host: string;
+  port: string;
+  username: string;
+  password: string;
+};
+
 export function proxyAvailable(env: Env): boolean {
-  return Boolean(
-    env.WEBSHARE_PROXY_HOST &&
-      env.WEBSHARE_PROXY_PORT &&
-      env.WEBSHARE_USERNAME &&
-      env.WEBSHARE_PASSWORD
-  );
+  return proxyCandidates(env).length > 0;
+}
+
+export function proxyCandidates(env: Env): WebshareProxyCandidate[] {
+  const candidates: WebshareProxyCandidate[] = [];
+
+  if (env.WEBSHARE_PROXY_HOST && env.WEBSHARE_PROXY_PORT && env.WEBSHARE_USERNAME && env.WEBSHARE_PASSWORD) {
+    candidates.push({
+      label: "default",
+      host: env.WEBSHARE_PROXY_HOST,
+      port: env.WEBSHARE_PROXY_PORT,
+      username: env.WEBSHARE_USERNAME,
+      password: env.WEBSHARE_PASSWORD
+    });
+  }
+
+  for (const candidate of parseProxyPool(env.WEBSHARE_PROXY_POOL)) {
+    if (!candidates.some((existing) => existing.host === candidate.host && existing.port === candidate.port)) {
+      candidates.push(candidate);
+    }
+  }
+
+  return candidates;
 }
 
 export async function fetchViaWebshareProxy(url: string, env: Env): Promise<Response> {
-  if (!proxyAvailable(env)) {
+  const candidates = proxyCandidates(env);
+  if (candidates.length === 0) {
     throw new AppError("proxy_unavailable", "代理未配置，请先设置 Webshare Worker secrets。");
   }
 
@@ -24,7 +50,31 @@ export async function fetchViaWebshareProxy(url: string, env: Env): Promise<Resp
     return fetch(url);
   }
 
-  return fetchViaConnect(target, env);
+  const failures: string[] = [];
+  for (const candidate of candidates) {
+    try {
+      return await fetchViaConnect(target, candidate);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "unknown";
+      failures.push(`${candidate.label}:${message}`);
+    }
+  }
+
+  throw new AppError("proxy_failed", `所有 Webshare 代理均抓取失败：${failures.join("；")}`);
+}
+
+function parseProxyPool(value?: string): WebshareProxyCandidate[] {
+  if (!value) return [];
+  return value
+    .split("|")
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .map((entry) => {
+      const [label, host, port, username, password] = entry.split(",").map((part) => part.trim());
+      if (!label || !host || !port || !username || !password) return null;
+      return { label, host, port, username, password };
+    })
+    .filter((candidate): candidate is WebshareProxyCandidate => Boolean(candidate));
 }
 
 function isAllowedProxyTarget(url: URL): boolean {
@@ -35,12 +85,12 @@ function isAllowedProxyTarget(url: URL): boolean {
   );
 }
 
-async function fetchViaConnect(target: URL, env: Env): Promise<Response> {
+async function fetchViaConnect(target: URL, proxy: WebshareProxyCandidate): Promise<Response> {
   const { connect } = await import("cloudflare:sockets");
   const socket = connect(
     {
-      hostname: env.WEBSHARE_PROXY_HOST!,
-      port: Number(env.WEBSHARE_PROXY_PORT!)
+      hostname: proxy.host,
+      port: Number(proxy.port)
     },
     {
       secureTransport: "starttls",
@@ -50,7 +100,7 @@ async function fetchViaConnect(target: URL, env: Env): Promise<Response> {
 
   const writer = socket.writable.getWriter();
   const reader = socket.readable.getReader();
-  const auth = btoa(`${env.WEBSHARE_USERNAME}:${env.WEBSHARE_PASSWORD}`);
+  const auth = btoa(`${proxy.username}:${proxy.password}`);
   const connectRequest = [
     `CONNECT ${target.hostname}:443 HTTP/1.1`,
     `Host: ${target.hostname}:443`,

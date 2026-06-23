@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import type { Env } from "../env";
+import { proxyAvailable } from "../services/proxy-client";
 
 export const healthRoutes = new Hono<{ Bindings: Env }>();
 
@@ -12,15 +13,8 @@ healthRoutes.get("/health", (c) => {
 });
 
 healthRoutes.get("/capabilities", (c) => {
-  const proxyAvailable = Boolean(
-    c.env.WEBSHARE_PROXY_HOST &&
-      c.env.WEBSHARE_PROXY_PORT &&
-      c.env.WEBSHARE_USERNAME &&
-      c.env.WEBSHARE_PASSWORD
-  );
-
   return c.json({
-    proxyAvailable,
+    proxyAvailable: proxyAvailable(c.env),
     queueEnabled: c.env.QUEUE_ENABLED === "true",
     fixtureAvailable: true,
     models: {
