@@ -67,7 +67,7 @@ generateRoutes.post("/generate", async (c) => {
           articleStream = streamArticle({ transcript, requirements: normalizedRequirements }, c.env);
         } catch (error) {
           const transcriptError = toAppError(error);
-          if (transcriptError.code !== "no_caption" || captionMode === "fixture") throw transcriptError;
+          if (!canFallbackToGeminiVideoUnderstanding(transcriptError, captionMode)) throw transcriptError;
 
           transcriptSource = geminiYouTubeFallbackSource(youtubeUrl, transcriptError);
           articleStream = streamArticleFromYouTubeUrl(
@@ -169,6 +169,18 @@ function geminiYouTubeFallbackSource(youtubeUrl: string, error: AppError): Trans
     fetchedAt: new Date().toISOString(),
     warnings: [`caption_fetch_failed:${error.code}`, "not_original_transcript"]
   };
+}
+
+function canFallbackToGeminiVideoUnderstanding(error: AppError, captionMode: CaptionMode): boolean {
+  if (captionMode === "fixture") return false;
+
+  return (
+    error.code === "no_caption" ||
+    error.code === "captcha_or_blocked" ||
+    error.code === "proxy_failed" ||
+    error.code === "parse_failed" ||
+    error.code === "stream_interrupted"
+  );
 }
 
 function isCaptionMode(mode: unknown): mode is CaptionMode {
