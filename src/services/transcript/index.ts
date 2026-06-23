@@ -1,4 +1,5 @@
 export type { CaptionMode, TranscriptResult, TranscriptSegment, TranscriptSource, TranscriptStats } from "./types";
+export { resolveTranscript } from "./orchestrator";
 export { parseVideoId } from "./video-id";
 
 import type { TranscriptSource } from "./types";

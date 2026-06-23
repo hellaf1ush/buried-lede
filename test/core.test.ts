@@ -30,17 +30,19 @@ describe("timedtext parser", () => {
 });
 
 describe("resolveTranscript", () => {
-  it("keeps the direct caption error in auto mode for non-fixture videos", async () => {
+  it("does not silently fall back to fixture in auto mode for non-fixture videos", async () => {
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => new Response("", { status: 200 }))
+      vi
+        .fn()
+        .mockResolvedValueOnce(new Response("", { status: 200 }))
+        .mockResolvedValueOnce(new Response("<html></html>", { status: 200 }))
     );
 
     await expect(
       resolveTranscript("https://www.youtube.com/watch?v=u1BAG9bGp74", "auto", {} as CloudflareBindings)
     ).rejects.toMatchObject({
-      code: "no_caption",
-      message: "该视频没有可用英文 timedtext 字幕。"
+      code: "parse_failed"
     });
   });
 });

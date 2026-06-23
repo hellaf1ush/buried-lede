@@ -1,9 +1,8 @@
 import type { Env } from "../env";
 import { sampleTranscript } from "../fixtures/xRh2sVcNXQ8";
 import { AppError } from "../utils/errors";
-import { proxyAvailable } from "./proxy-client";
 import type { CaptionMode, TranscriptResult, TranscriptSegment } from "./transcript";
-import { parseVideoId } from "./transcript";
+import { parseVideoId, resolveTranscript as resolveTranscriptFromExtractor } from "./transcript";
 
 const fixtureVideoId = sampleTranscript.videoId;
 
@@ -14,31 +13,7 @@ export async function resolveTranscript(
   mode: CaptionMode,
   env: Env
 ): Promise<TranscriptResult> {
-  const videoId = parseVideoId(youtubeUrl);
-  if (!videoId) throw new AppError("invalid_url", "请输入有效的 YouTube 视频链接。");
-
-  if (mode === "fixture") return fixtureTranscript(videoId);
-
-  let directError: unknown;
-  if (mode === "direct" || mode === "auto") {
-    try {
-      return await fetchTimedTextTranscript(videoId);
-    } catch (error) {
-      directError = error;
-      if (mode === "direct") throw error;
-    }
-  }
-
-  if (mode === "proxy") {
-    if (!proxyAvailable(env)) {
-      throw new AppError("proxy_unavailable", "代理未配置，请先设置 Webshare Worker secrets。");
-    }
-    throw new AppError("captcha_or_blocked", "代理接口已预留，当前本地实现未启用 TCP socket 链路。");
-  }
-
-  if (videoId === fixtureVideoId) return fixtureTranscript(videoId);
-  if (mode === "auto" && directError) throw directError;
-  throw new AppError("captcha_or_blocked", "字幕抓取失败，可切换代理或示例字幕。");
+  return resolveTranscriptFromExtractor(youtubeUrl, mode, env);
 }
 
 export function fixtureTranscript(videoId: string): TranscriptResult {
