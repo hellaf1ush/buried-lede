@@ -1,0 +1,1 @@
+export const REQUIREMENT_NORMALIZER_PROMPT_VERSION = "mock-v1";

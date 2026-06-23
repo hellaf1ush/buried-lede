@@ -1,0 +1,138 @@
+import { Hono } from "hono";
+import type { Env } from "../env";
+import { createContextStore, makeStoredEvent } from "../services/context-store";
+import { streamArticle } from "../services/gemini-rest";
+import { assertRateLimit } from "../services/rate-limit";
+import { normalizeRequirements } from "../services/requirement-normalizer";
+import { parseSections } from "../services/section-parser";
+import type { CaptionMode } from "../services/transcript";
+import { resolveTranscript } from "../services/youtube";
+import { createJobId } from "../utils/ids";
+import { createStreamEventWriter } from "../utils/ndjson";
+import { toAppError } from "../utils/errors";
+
+type GenerateRequest = {
+  youtubeUrl?: string;
+  generationRequest?: string;
+  captionMode?: CaptionMode;
+};
+
+export const generateRoutes = new Hono<{ Bindings: Env }>();
+
+generateRoutes.post("/generate", async (c) => {
+  let input: GenerateRequest = {};
+
+  try {
+    input = await c.req.json<GenerateRequest>();
+  } catch {
+    return c.json({ error: "invalid_json" }, 400);
+  }
+
+  try {
+    await assertRateLimit(c, "generate");
+  } catch (error) {
+    const appError = toAppError(error);
+    return c.json(appError.toResponse(), 429);
+  }
+
+  const jobId = createJobId();
+  const youtubeUrl = input.youtubeUrl?.trim() || "https://www.youtube.com/watch?v=xRh2sVcNXQ8";
+  const generationRequest = input.generationRequest?.trim() || "默认深度商业杂志风格";
+  const captionMode = isCaptionMode(input.captionMode) ? input.captionMode : "fixture";
+
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const events = createStreamEventWriter(controller, jobId);
+      const contextStore = createContextStore(c.env);
+      let chars = 0;
+      let markdown = "";
+      let jobCreated = false;
+
+      const emit = async (type: Parameters<typeof events.write>[0], payload: Record<string, unknown>) => {
+        const seq = events.write(type, payload);
+        await contextStore.appendEvent(makeStoredEvent(jobId, seq, type, payload));
+      };
+
+      try {
+        const normalizedRequirements = await normalizeRequirements(generationRequest, c.env);
+        const transcript = await resolveTranscript(youtubeUrl, captionMode, c.env);
+
+        await contextStore.createJob({
+          id: jobId,
+          youtubeUrl,
+          generationRequest,
+          normalizedRequirements,
+          captionMode,
+          transcriptSource: transcript.source
+        });
+        jobCreated = true;
+
+        await emit("job", {
+          status: "running",
+          transport: "ndjson",
+          mode: c.env.GEMINI_MODE === "real" ? "real" : "mock"
+        });
+        await emit("requirements", normalizedRequirements);
+        await emit("status", {
+          stage: "transcript",
+          source: transcript.source,
+          language: transcript.language,
+          youtubeUrl,
+          generationRequest
+        });
+
+        for await (const chunk of streamArticle({ transcript, requirements: normalizedRequirements }, c.env)) {
+          chars += chunk.length;
+          markdown += chunk;
+          await emit("delta", { text: chunk });
+
+          if (chars > 120) {
+            await contextStore.savePartial(jobId, markdown);
+            await emit("checkpoint", { chars });
+          }
+        }
+
+        const sections = parseSections(markdown);
+        await contextStore.saveSections(jobId, sections);
+        await contextStore.saveFinal(jobId, markdown);
+        await emit("sections", {
+          sections: sections.map((section) => ({
+            id: section.id,
+            idx: section.idx,
+            title: section.title,
+            level: section.level
+          }))
+        });
+        await emit("done", { status: "completed", chars });
+      } catch (error) {
+        const appError = toAppError(error);
+        if (jobCreated) {
+          await contextStore.markFailed(jobId, appError.code, appError.message, markdown);
+          await emit("error", {
+            code: appError.code,
+            message: appError.message
+          });
+        } else {
+          events.write("error", {
+            code: appError.code,
+            message: appError.message
+          });
+        }
+      } finally {
+        controller.close();
+      }
+    }
+  });
+
+  return new Response(stream, {
+    headers: {
+      "Content-Type": "application/x-ndjson; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Accel-Buffering": "no"
+    }
+  });
+});
+
+function isCaptionMode(mode: unknown): mode is CaptionMode {
+  return mode === "auto" || mode === "direct" || mode === "proxy" || mode === "fixture";
+}

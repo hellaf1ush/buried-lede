@@ -1,0 +1,23 @@
+name = "youtube-transcript-article-worker"
+main = "src/worker.ts"
+compatibility_date = "2025-12-01"
+
+[assets]
+directory = "./dist/client"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+
+[vars]
+APP_ENV = "development"
+QUEUE_ENABLED = "false"
+GEMINI_MODE = "mock"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "youtube_transcript_article_worker"
+database_id = "local-youtube-transcript-article-worker"
+migrations_dir = "migrations"
+
+[[kv_namespaces]]
+binding = "ARTICLE_KV"
+id = "local_article_kv"

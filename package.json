@@ -1,0 +1,32 @@
+{
+  "name": "youtube-transcript-article-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "deploy": "npm run build && wrangler deploy",
+    "deploy:real": "npm run build && wrangler deploy --keep-vars --var GEMINI_MODE:real",
+    "dev": "npm run build && wrangler dev --local",
+    "eval": "vitest run test/eval.test.ts",
+    "eval:judge": "node scripts/eval-judge-placeholder.mjs",
+    "smoke:playwright": "node scripts/playwright-smoke.mjs",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@preact/preset-vite": "^2.10.2",
+    "hono": "^4.10.7",
+    "preact": "^10.28.0",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260620.0",
+    "@types/node": "^26.0.0",
+    "playwright": "^1.61.1",
+    "typescript": "^5.9.2",
+    "vite": "^7.2.7",
+    "vitest": "^4.1.9",
+    "wrangler": "^4.55.0"
+  }
+}
