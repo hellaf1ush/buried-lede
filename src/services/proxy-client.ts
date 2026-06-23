@@ -9,6 +9,8 @@ type WebshareProxyCandidate = {
   password: string;
 };
 
+const proxyOperationTimeoutMs = 5000;
+
 export function proxyAvailable(env: Env): boolean {
   return proxyCandidates(env).length > 0;
 }
@@ -110,7 +112,7 @@ async function fetchViaConnect(target: URL, proxy: WebshareProxyCandidate): Prom
     ""
   ].join("\r\n");
 
-  await writer.write(new TextEncoder().encode(connectRequest));
+  await withTimeout(writer.write(new TextEncoder().encode(connectRequest)), "代理 CONNECT 写入超时。");
   const connectHead = await readHttpHead(reader);
   if (!connectHead.startsWith("HTTP/1.1 200") && !connectHead.startsWith("HTTP/1.0 200")) {
     throw new AppError("proxy_failed", "Webshare CONNECT 代理连接失败。");
@@ -132,7 +134,7 @@ async function fetchViaConnect(target: URL, proxy: WebshareProxyCandidate): Prom
     ""
   ].join("\r\n");
 
-  await secureWriter.write(new TextEncoder().encode(request));
+  await withTimeout(secureWriter.write(new TextEncoder().encode(request)), "代理 HTTPS 请求写入超时。");
   const raw = await readHttpResponse(secureReader, 1_500_000);
   await secureSocket.close();
 
@@ -144,7 +146,7 @@ async function readHttpHead(reader: ReadableStreamDefaultReader<Uint8Array>): Pr
   let raw = "";
 
   while (!raw.includes("\r\n\r\n")) {
-    const { done, value } = await reader.read();
+    const { done, value } = await withTimeout(reader.read(), "代理 CONNECT 响应超时。");
     if (done || !value) break;
     raw += decoder.decode(value);
     if (raw.length > 16_384) throw new AppError("proxy_failed", "代理响应头过大。");
@@ -158,7 +160,7 @@ async function readHttpResponse(reader: ReadableStreamDefaultReader<Uint8Array>,
   let size = 0;
 
   while (true) {
-    const { done, value } = await reader.read();
+    const { done, value } = await withTimeout(reader.read(), "代理 HTTPS 响应超时。");
     if (done) break;
     if (!value) continue;
     size += value.byteLength;
@@ -173,6 +175,20 @@ async function readHttpResponse(reader: ReadableStreamDefaultReader<Uint8Array>,
     offset += chunk.byteLength;
   }
   return output;
+}
+
+async function withTimeout<T>(promise: Promise<T>, message: string): Promise<T> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timeout = setTimeout(() => reject(new AppError("proxy_failed", message)), proxyOperationTimeoutMs);
+      })
+    ]);
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
 }
 
 function responseFromRawHttp(raw: Uint8Array): Response {
