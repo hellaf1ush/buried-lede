@@ -41,6 +41,7 @@ npm run build
 - `direct`：先尝试 `timedtext?type=list`，再解析 watch 页面 `captionTracks`，支持公开人工字幕和公开 ASR 自动字幕。
 - `proxy`：通过 Webshare + Cloudflare TCP sockets 走 HTTP CONNECT 抓取公开 watch/caption 地址；未配置时明确返回 `proxy_unavailable`。
 - `auto`：优先直连，遇到验证码、风控或网络阻断且已配置代理时再走 proxy；不会静默降级到 fixture。
+- `gemini:fallback`：当公开字幕链路明确返回 `no_caption` 时，改用 Gemini YouTube URL 视频理解生成文章。页面和存储 source 会标注 `gemini:fallback:youtube_url_video_understanding:gemini_api`，这不是原始字幕转写。
 
 解析后字幕统一成 segment 列表和纯文本，并产出结构化 source：provider、mode、discovery、transport、language、是否 ASR、segment 数和字符数。主生成 prompt 只消费规范化后的字幕上下文。
 
@@ -49,12 +50,15 @@ npm run build
 - 支持公开可访问且 YouTube 暴露字幕轨道的视频。
 - 不使用 YouTube 登录、Cookie、账号态、会员权限或年龄验证绕过。
 - `login_required` 表示该视频需要账号验证，公开抓取模式会停止。
+- `no_caption` 表示该视频没有公开字幕轨道。此时可以走 Gemini YouTube URL 视频理解兜底，但输出必须标注来源，不能冒充字幕提取结果。
 - Webshare 只解决出口 IP 风控、验证码或区域网络不稳定，不绕过账号权限。
 - fixture 只用于显式演示，不能冒充真实字幕。
 
 ## Gemini 流式输出
 
 生产设计使用 Gemini REST `streamGenerateContent`，Worker 保存 `GEMINI_API_KEY` secret，前端永远拿不到 key。
+
+当字幕抓取成功时，Gemini 只接收规范化后的字幕文本。当字幕抓取明确失败为 `no_caption` 时，Worker 调用 Gemini 的 YouTube URL 视频理解能力，将公开视频 URL 作为输入生成文章，并在 source 中保留原失败原因和 fallback 标记。
 
 默认本地：
 
