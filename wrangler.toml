@@ -15,9 +15,9 @@ GEMINI_MODE = "mock"
 [[d1_databases]]
 binding = "DB"
 database_name = "youtube_transcript_article_worker"
-database_id = "local-youtube-transcript-article-worker"
+database_id = "665149d6-d06e-43fe-975e-c4b3206b7ec5"
 migrations_dir = "migrations"
 
 [[kv_namespaces]]
 binding = "ARTICLE_KV"
-id = "local_article_kv"
+id = "9ffa29a67a3d46fe9b76bf0f5b325006"
