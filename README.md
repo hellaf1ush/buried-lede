@@ -38,11 +38,19 @@ npm run build
 字幕链路按模式区分：
 
 - `fixture`：显式使用内置示例视频 `xRh2sVcNXQ8` 字幕，UI 会标注来源，不静默冒充真实字幕。
-- `direct`：通过 YouTube timedtext 基础路径尝试直连获取字幕。
-- `proxy`：预留 Webshare + Cloudflare TCP sockets 路径；未配置时明确返回 `proxy_unavailable`。
-- `auto`：优先直连，失败后可降级到示例字幕或提示代理配置。
+- `direct`：先尝试 `timedtext?type=list`，再解析 watch 页面 `captionTracks`，支持公开人工字幕和公开 ASR 自动字幕。
+- `proxy`：通过 Webshare + Cloudflare TCP sockets 走 HTTP CONNECT 抓取公开 watch/caption 地址；未配置时明确返回 `proxy_unavailable`。
+- `auto`：优先直连，遇到验证码、风控或网络阻断且已配置代理时再走 proxy；不会静默降级到 fixture。
 
-解析后字幕统一成 segment 列表和纯文本，主生成 prompt 只消费规范化后的字幕上下文。
+解析后字幕统一成 segment 列表和纯文本，并产出结构化 source：provider、mode、discovery、transport、language、是否 ASR、segment 数和字符数。主生成 prompt 只消费规范化后的字幕上下文。
+
+公开抓取边界：
+
+- 支持公开可访问且 YouTube 暴露字幕轨道的视频。
+- 不使用 YouTube 登录、Cookie、账号态、会员权限或年龄验证绕过。
+- `login_required` 表示该视频需要账号验证，公开抓取模式会停止。
+- Webshare 只解决出口 IP 风控、验证码或区域网络不稳定，不绕过账号权限。
+- fixture 只用于显式演示，不能冒充真实字幕。
 
 ## Gemini 流式输出
 
@@ -112,7 +120,7 @@ POST /api/sections/:sectionId/5w1h
 
 - Cloudflare Workers、D1、KV、Queues 都可从免费额度开始，但公开站点必须限流。
 - Gemini AI Studio API key 可从 [AI Studio](https://aistudio.google.com/api-keys) 获取；免费层有额度限制。
-- Webshare 代理为可选增强，用于 YouTube 验证码/风控场景；未配置不影响示例字幕演示。
+- Webshare 代理为可选增强，用于公开视频的 YouTube 验证码/风控场景；未配置不影响直连和示例字幕演示。
 - R2、Turnstile、Durable Objects、Workflows 是商业化升级项，不是默认部署依赖。
 
 ## Cloudflare 资源创建
