@@ -1,6 +1,10 @@
 export function parseVideoId(input: string): string | null {
+  const trimmed = input.trim();
+  // 直接是 11 位视频 ID
+  if (/^[a-zA-Z0-9_-]{11}$/.test(trimmed)) return trimmed;
+
   try {
-    const url = new URL(input);
+    const url = new URL(trimmed);
     const host = url.hostname.replace(/^www\./, "");
 
     if (host === "youtu.be") return normalizeVideoId(url.pathname.slice(1));

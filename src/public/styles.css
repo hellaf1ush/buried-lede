@@ -224,6 +224,14 @@ button {
   margin-top: 36px;
 }
 
+.sourceAuditPanel {
+  display: grid;
+  gap: 10px;
+  padding: 12px 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
 .infoRow {
   display: grid;
   grid-template-columns: 22px minmax(0, 1fr) auto;
@@ -634,6 +642,14 @@ textarea:focus {
   background: rgba(21, 24, 22, 0.82);
 }
 
+.consoleWidePanel {
+  grid-column: 2 / 4;
+  min-width: 0;
+  padding: 26px;
+  overflow: auto;
+  background: rgba(21, 24, 22, 0.82);
+}
+
 .panelHeader {
   display: flex;
   align-items: start;
@@ -662,6 +678,131 @@ textarea:focus {
 .jobList {
   display: grid;
   gap: 2px;
+}
+
+.adminTable {
+  display: grid;
+  gap: 1px;
+  min-width: 760px;
+  border: 1px solid var(--line);
+  background: var(--line);
+}
+
+.adminTableHead,
+.adminTableRow {
+  display: grid;
+  align-items: center;
+  gap: 14px;
+  min-height: 48px;
+  padding: 0 14px;
+  background: rgba(17, 20, 18, 0.96);
+}
+
+.adminTableHead {
+  color: var(--muted);
+  font-size: 0.76rem;
+  font-weight: 800;
+  text-transform: uppercase;
+}
+
+.adminTableRow {
+  border: 0;
+  color: var(--text);
+  text-align: left;
+}
+
+button.adminTableRow {
+  cursor: pointer;
+}
+
+button.adminTableRow:hover {
+  background: rgba(85, 217, 238, 0.08);
+}
+
+.jobsTable {
+  grid-template-columns: 92px minmax(170px, 1.2fr) minmax(170px, 1fr) 110px 70px 70px 54px;
+}
+
+.eventsTable {
+  grid-template-columns: 70px minmax(180px, 0.8fr) 54px 110px minmax(260px, 1.6fr);
+}
+
+.monoCell,
+.adminTable code {
+  overflow: hidden;
+  color: var(--muted);
+  font-family: "SFMono-Regular", Consolas, monospace;
+  font-size: 0.76rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.statusPill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 26px;
+  width: fit-content;
+  max-width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 0 8px;
+  color: var(--muted);
+  font-size: 0.74rem;
+  font-weight: 800;
+}
+
+.statusPill.success {
+  border-color: rgba(127, 219, 123, 0.45);
+  color: var(--green);
+}
+
+.statusPill.warn {
+  border-color: rgba(241, 211, 91, 0.48);
+  color: var(--yellow);
+}
+
+.statusPill.neutral {
+  border-color: rgba(85, 217, 238, 0.42);
+  color: var(--cyan);
+}
+
+.systemGrid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(150px, 1fr));
+  gap: 12px;
+}
+
+.statusTile {
+  display: grid;
+  align-content: space-between;
+  min-height: 104px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 14px;
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.statusTile span {
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.statusTile strong {
+  overflow-wrap: anywhere;
+  font-size: 1.03rem;
+}
+
+.statusTile.good strong {
+  color: var(--green);
+}
+
+.statusTile.warn strong {
+  color: var(--yellow);
+}
+
+.statusTile.bad strong {
+  color: var(--red);
 }
 
 .jobRow {
@@ -840,11 +981,20 @@ textarea:focus {
   .leftRail,
   .consoleSidebar,
   .jobHistory,
+  .consoleWidePanel,
   .articlePaper,
   .fivePanel,
   .snapshotGrid aside {
     border-right: 0;
     border-left: 0;
+  }
+
+  .consoleWidePanel {
+    grid-column: auto;
+  }
+
+  .systemGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
@@ -852,6 +1002,7 @@ textarea:focus {
   .topBar,
   .workspaceMain,
   .jobHistory,
+  .consoleWidePanel,
   .leftRail,
   .consoleSidebar {
     padding: 18px;
@@ -870,4 +1021,185 @@ textarea:focus {
   .modeButton {
     min-height: 38px;
   }
+
+  .systemGrid {
+    grid-template-columns: 1fr;
+  }
 }
+
+/* —— provider / tone / 字幕来源 选择器 + 字幕调试台 —— */
+.optionGrid {
+  grid-column: 3 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 18px;
+  margin-top: 6px;
+}
+.optionGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.optionLabel {
+  font-size: 0.74rem;
+  color: var(--muted);
+  letter-spacing: 0.02em;
+}
+.optionHint {
+  color: var(--faint);
+  font-size: 0.68rem;
+  margin-left: 6px;
+}
+.segmented {
+  display: inline-flex;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg-2);
+}
+.segmented .modeButton {
+  padding: 6px 14px;
+  border-radius: 7px;
+  color: var(--muted);
+  font-size: 0.82rem;
+  transition: background 0.15s, color 0.15s;
+}
+.segmented .modeButton:hover:not(:disabled) {
+  color: var(--text);
+}
+.segmented .modeButton.active {
+  background: var(--cyan);
+  color: var(--ink);
+  font-weight: 600;
+}
+.segmented .modeButton:disabled {
+  opacity: 0.34;
+  cursor: not-allowed;
+}
+.transcriptDebug {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-width: 760px;
+}
+.debugResult {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.attemptList {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.transcriptPreview {
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px 14px;
+  color: var(--muted);
+  font-size: 0.82rem;
+  line-height: 1.55;
+  max-height: 220px;
+  overflow: auto;
+}
+.optionDesc {
+  display: block;
+  margin-top: 6px;
+  max-width: 360px;
+  font-size: 0.72rem;
+  line-height: 1.5;
+  color: var(--faint);
+}
+.turnstileBlock {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+.langSelect {
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  color: var(--text);
+  padding: 8px 12px;
+  font-size: 0.84rem;
+  min-width: 190px;
+  cursor: pointer;
+}
+.langSelect:disabled { opacity: 0.5; cursor: wait; }
+.langSelect optgroup { color: var(--muted); }
+.langSelect option { color: var(--ink); }
+.actionBlock {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 16px;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 4px;
+}
+.actionBlock .primaryAction {
+  min-width: 160px;
+  margin-left: auto;
+}
+.actionBlock .turnstileBlock {
+  margin-top: 0;
+}
+.articleBody { position: relative; }
+.streamCursor {
+  display: inline-block;
+  width: 8px;
+  height: 1.05em;
+  margin-left: 2px;
+  vertical-align: text-bottom;
+  background: var(--ink);
+  animation: streamBlink 1s steps(2, start) infinite;
+}
+@keyframes streamBlink { 0%,50% { opacity: 1; } 50.01%,100% { opacity: 0; } }
+.pipelineSteps { display: flex; flex-wrap: wrap; gap: 6px; }
+.pipeStep {
+  font-size: 0.7rem;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  color: var(--faint);
+}
+.pipeStep.done { color: var(--green); border-color: rgba(145, 217, 137, 0.4); }
+.pipeStep.active {
+  color: var(--ink);
+  background: var(--cyan);
+  border-color: var(--cyan);
+  font-weight: 600;
+}
+/* 质量自检打分面板 */
+.scorePanel {
+  margin-bottom: 16px;
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel-2);
+}
+.scoreHead { display: flex; align-items: flex-start; gap: 18px; flex-wrap: wrap; }
+.scoreOverall {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  min-width: 84px; padding: 10px 14px; border-radius: 10px;
+  border: 1px solid var(--line);
+}
+.scoreOverall strong { font-size: 2rem; line-height: 1; font-family: Georgia, serif; }
+.scoreOverall span { margin-top: 4px; font-size: 0.7rem; color: var(--muted); }
+.scoreOverall.good { color: var(--green); border-color: rgba(145,217,137,0.4); }
+.scoreOverall.warn { color: var(--yellow); border-color: rgba(228,201,90,0.4); }
+.scoreOverall.bad { color: var(--red); border-color: rgba(231,120,120,0.4); }
+.scoreDims { flex: 1; min-width: 260px; display: grid; grid-template-columns: 1fr 1fr; gap: 10px 18px; }
+.scoreDim { display: flex; flex-direction: column; gap: 4px; }
+.scoreDimTop { display: flex; justify-content: space-between; font-size: 0.8rem; color: var(--text); }
+.scoreDimVal { color: var(--muted); }
+.scoreBar { height: 5px; border-radius: 3px; background: var(--bg-2); overflow: hidden; }
+.scoreBarFill { height: 100%; background: var(--cyan); }
+.scoreReason { margin: 0; font-size: 0.72rem; color: var(--faint); line-height: 1.5; }
+.scoreSuggestions { margin: 14px 0 0; padding-left: 18px; color: var(--muted); font-size: 0.8rem; line-height: 1.6; }

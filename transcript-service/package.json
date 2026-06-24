@@ -1,0 +1,13 @@
+{
+  "name": "youtube-transcript-fetch-service",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "独立的 YouTube 字幕抓取服务：内部用 yt-dlp(+deno) 经 ISP 代理抓取，带鉴权，供 Cloudflare Worker 等调用。部署在境外机器（阿里云香港）。",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node src/server.mjs"
+  }
+}

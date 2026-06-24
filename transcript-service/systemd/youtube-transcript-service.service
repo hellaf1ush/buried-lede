@@ -1,0 +1,18 @@
+[Unit]
+Description=YouTube Transcript Fetch Service (yt-dlp)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/youtube-transcript-service
+EnvironmentFile=/etc/youtube-transcript-service.env
+Environment=HOME=/root
+ExecStart=/usr/bin/env node src/server.mjs
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

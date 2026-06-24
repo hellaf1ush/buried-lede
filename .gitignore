@@ -7,3 +7,7 @@ node_modules/
 npm-debug.log*
 playwright-report/
 test-results/
+
+.secrets/
+
+.DS_Store

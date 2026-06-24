@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import type { Env } from "../env";
 import { createContextStore } from "../services/context-store";
-import { generateFiveWOneH } from "../services/gemini-rest";
+import { generateFiveWOneH, isToneLevel, resolveProviderName } from "../services/llm";
 import { assertRateLimit } from "../services/rate-limit";
 import { FiveWOneHSchema } from "../schemas/five-w-one-h";
 import { AppError, toAppError } from "../utils/errors";
@@ -32,7 +32,11 @@ summarizeRoutes.post("/sections/:sectionId/5w1h", async (c) => {
     const context = await store.getSummaryContext(jobId, sectionId);
     if (!context) throw new AppError("section_not_found", "章节不存在或上下文尚未保存。", 404);
 
-    const summary = FiveWOneHSchema.parse(await generateFiveWOneH(context, c.env));
+    // 复用文章生成所用的 provider / tone（前端随 jobId 一并回传，仍不含正文）。
+    const provider = resolveProviderName(typeof body.provider === "string" ? body.provider : undefined, c.env);
+    const tone = isToneLevel(body.tone) ? body.tone : "balanced";
+
+    const summary = FiveWOneHSchema.parse(await generateFiveWOneH(provider, context, tone, c.env));
     await store.saveSummary(jobId, sectionId, summary);
     return c.json(summary);
   } catch (error) {

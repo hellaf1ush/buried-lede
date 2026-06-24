@@ -17,6 +17,10 @@ describe("parseVideoId", () => {
     expect(parseVideoId("https://www.youtube.com/shorts/xRh2sVcNXQ8")).toBe("xRh2sVcNXQ8");
   });
 
+  it("accepts a bare 11-char video id", () => {
+    expect(parseVideoId("xRh2sVcNXQ8")).toBe("xRh2sVcNXQ8");
+  });
+
   it("rejects non YouTube URLs", () => {
     expect(parseVideoId("https://example.com/watch?v=xRh2sVcNXQ8")).toBeNull();
   });
@@ -31,18 +35,11 @@ describe("timedtext parser", () => {
 
 describe("resolveTranscript", () => {
   it("does not silently fall back to fixture in auto mode for non-fixture videos", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi
-        .fn()
-        .mockResolvedValueOnce(new Response("", { status: 200 }))
-        .mockResolvedValueOnce(new Response("<html></html>", { status: 200 }))
-    );
-
+    // auto 模式且未配置外置字幕服务时，应明确报错而不是悄悄用 fixture 字幕。
     await expect(
       resolveTranscript("https://www.youtube.com/watch?v=u1BAG9bGp74", "auto", {} as CloudflareBindings)
     ).rejects.toMatchObject({
-      code: "parse_failed"
+      code: "proxy_unavailable"
     });
   });
 });

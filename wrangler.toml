@@ -1,6 +1,7 @@
 name = "youtube-transcript-article-worker"
 main = "src/worker.ts"
 compatibility_date = "2025-12-01"
+compatibility_flags = ["nodejs_compat"]
 
 [assets]
 directory = "./dist/client"
@@ -10,7 +11,20 @@ not_found_handling = "single-page-application"
 [vars]
 APP_ENV = "development"
 QUEUE_ENABLED = "false"
-GEMINI_MODE = "mock"
+GEMINI_MODE = "real"
+TRANSCRIPT_SERVICE_URL = "https://yt-caption.cyberconsole.top"
+# Turnstile 人机验证（sitekey 公开可提交；secret 走 `wrangler secret put TURNSTILE_SECRET`）
+TURNSTILE_SITEKEY = "0x4AAAAAADqb1E-T7kMtXuBO"
+BROWSER_PROVIDER_ENABLED = "false"
+BROWSER_MAX_DURATION_MS = "45000"
+
+[browser]
+binding = "MYBROWSER"
+
+# Workers AI：平台内嵌入推理（bge-m3 多语言），用于长文 Map 路径的语义切片。
+# 平台内调用、无外部 key、不出网；免费额度 10k neurons/天 ≈ 千余条视频/天。
+[ai]
+binding = "AI"
 
 [[d1_databases]]
 binding = "DB"

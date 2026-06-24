@@ -16,7 +16,7 @@ export async function assertRateLimit(c: Context<{ Bindings: Env }>, bucket: Buc
   const current = Number((await c.env.ARTICLE_KV.get(key)) ?? "0");
 
   if (current >= limit.count) {
-    throw new AppError("gemini_rate_limited", "当前访问频率过高，请稍后再试。", 429);
+    throw new AppError("rate_limited", "当前访问频率过高，请稍后再试。", 429);
   }
 
   await c.env.ARTICLE_KV.put(key, String(current + 1), { expirationTtl: limit.ttl });

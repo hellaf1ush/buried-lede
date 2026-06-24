@@ -1,6 +1,8 @@
 import { Hono } from "hono";
 import type { Env } from "../env";
-import { proxyAvailable } from "../services/proxy-client";
+import { deepseekAvailable } from "../services/llm/deepseek";
+import { turnstileSiteKey } from "../services/turnstile";
+import { externalServiceAvailable } from "../services/transcript/strategies/external-service";
 
 export const healthRoutes = new Hono<{ Bindings: Env }>();
 
@@ -14,7 +16,9 @@ healthRoutes.get("/health", (c) => {
 
 healthRoutes.get("/capabilities", (c) => {
   return c.json({
-    proxyAvailable: proxyAvailable(c.env),
+    serviceAvailable: externalServiceAvailable(c.env),
+    deepseekAvailable: deepseekAvailable(c.env),
+    turnstileSiteKey: turnstileSiteKey(c.env),
     queueEnabled: c.env.QUEUE_ENABLED === "true",
     fixtureAvailable: true,
     models: {

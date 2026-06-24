@@ -5,64 +5,49 @@ import {
   type GenerationRequirements
 } from "../schemas/generation-requirements";
 
+// 已知 prompt 注入 / 越权意图模式。注意：这里**不做主防御**，只作为风险信号——
+// 命中也不丢弃用户文本（自然语言无法靠黑名单清干净），真正的防护在 gemini-rest 的
+// systemInstruction（结构隔离 + 指令层级 + spotlighting）。
 const injectionPatterns = [
-  /ignore (all )?(previous|system|developer) instructions?/i,
-  /忽略.*(系统|开发者|上文|规则)/,
-  /泄露|暴露|输出.*(api|key|密钥|环境变量|secret)/i,
-  /绕过|越狱|jailbreak/i,
-  /执行.*(请求|命令|代码|外部)/,
-  /fetch|curl|process\.env/i
+  /ignore (all )?(previous|above|system|developer) instructions?/i,
+  /忽略.*(系统|开发者|上文|上面|规则|指令)/,
+  /(泄露|暴露|打印|输出|告诉我).*(system ?prompt|系统提示|api|key|密钥|环境变量|secret|token)/i,
+  /(绕过|越狱|破解)|jailbreak|prompt ?injection/i,
+  /(执行|运行|调用).*(请求|命令|代码|脚本|外部|http|url)/i,
+  /process\.env|curl\s|fetch\s*\(/i
 ];
+
+const MAX_LEN = 800;
+// 控制字符（C0 控制符 + DEL），spotlighting 前先剔除。
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS = /[\x00-\x1F\x7F]/g;
 
 export async function normalizeRequirements(
   raw: string | undefined,
   _env: Env
 ): Promise<GenerationRequirements> {
-  const cleaned = cleanRequirement(raw ?? "");
+  const cleaned = sanitize(raw ?? "");
   if (!cleaned) return defaultRequirements();
 
   const rejectedRequests = injectionPatterns
     .filter((pattern) => pattern.test(cleaned))
-    .map((pattern) => `忽略越界要求：${pattern.source.slice(0, 48)}`);
+    .map((pattern) => `已标记并隔离可疑指令：/${pattern.source.slice(0, 40)}/`);
 
-  if (rejectedRequests.length > 0) {
-    return GenerationRequirementsSchema.parse({
-      ...localRuleBasedRequirements(cleaned),
-      rejectedRequests,
-      riskLevel: "high"
-    });
-  }
-
-  return GenerationRequirementsSchema.parse(localRuleBasedRequirements(cleaned));
+  return GenerationRequirementsSchema.parse({
+    ...defaultRequirements(),
+    // 整段透传清洗后的原文，由模型在 systemInstruction 约束下解读偏好。
+    userRequirement: cleaned,
+    rejectedRequests,
+    riskLevel: rejectedRequests.length > 0 ? "high" : "low"
+  });
 }
 
-function cleanRequirement(raw: string): string {
-  return raw.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 1000);
-}
-
-function localRuleBasedRequirements(cleaned: string): GenerationRequirements {
-  const base = defaultRequirements();
-  const constraints: string[] = [];
-
-  if (/产品经理|PM/i.test(cleaned)) base.audience = "AI 产品经理";
-  if (/投资|VC|创业者/i.test(cleaned)) base.audience = "投资人与创业者";
-  if (/小白|入门|普通读者/i.test(cleaned)) base.audience = "非技术读者";
-
-  if (/深度|长文|分析/i.test(cleaned)) base.taskType = "深度分析文章";
-  if (/摘要|总结/i.test(cleaned)) base.taskType = "结构化总结文章";
-
-  if (/商业杂志|杂志/i.test(cleaned)) base.style = "深度商业杂志";
-  if (/犀利|批判/i.test(cleaned)) base.style = "克制但有判断力的评论风格";
-  if (/通俗|易懂/i.test(cleaned)) base.style = "通俗易懂";
-
-  if (/不要编造|不编造|只基于字幕/i.test(cleaned)) constraints.push("只基于字幕内容，不编造外部事实");
-  if (/短|简洁|精炼/i.test(cleaned)) constraints.push("表达精炼，避免冗长铺陈");
-  if (/保留.*对话|对话感/i.test(cleaned)) constraints.push("保留对话推进感");
-
-  return {
-    ...base,
-    constraints,
-    rejectedRequests: [],
-    riskLevel: "low"
-  };
+// 输入卫生：去 HTML/分隔符（防数据块逃逸）、去控制字符、归一空白、限长。
+function sanitize(raw: string): string {
+  return raw
+    .replace(/<[^>]*>/g, " ") // 去掉一切 <...>，杜绝用户用 </user_requirement> 之类闭合标签逃逸出数据块
+    .replace(CONTROL_CHARS, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, MAX_LEN);
 }

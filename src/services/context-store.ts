@@ -13,6 +13,8 @@ type CreateJobInput = {
   normalizedRequirements?: GenerationRequirements;
   captionMode: string;
   transcriptSource: string;
+  title?: string;
+  model?: string;
 };
 
 type SnapshotSection = {
@@ -46,6 +48,16 @@ export type JobListItem = {
   lastSeq: number;
 };
 
+export type AdminEventListItem = {
+  jobId: string;
+  jobTitle: string | null;
+  jobStatus: string | null;
+  seq: number;
+  type: string;
+  payload: unknown;
+  createdAt: string;
+};
+
 export class ContextStore {
   constructor(private readonly env: Env) {}
 
@@ -66,9 +78,9 @@ export class ContextStore {
         input.transcriptSource,
         input.generationRequest,
         JSON.stringify(input.normalizedRequirements ?? {}),
-        "Mock Article",
+        input.title ?? "YouTube 文章",
         ARTICLE_PROMPT_VERSION,
-        ARTICLE_MODEL,
+        input.model ?? ARTICLE_MODEL,
         new Date().toISOString()
       )
       .run();
@@ -110,6 +122,10 @@ export class ContextStore {
     await this.env.DB.prepare("UPDATE jobs SET status = ?, completed_at = ? WHERE id = ?")
       .bind("completed", new Date().toISOString(), jobId)
       .run();
+  }
+
+  async updateJobTitle(jobId: string, title: string): Promise<void> {
+    await this.env.DB.prepare("UPDATE jobs SET title = ? WHERE id = ?").bind(title, jobId).run();
   }
 
   async saveSections(jobId: string, sections: SectionDraft[]): Promise<void> {
@@ -269,6 +285,59 @@ export class ContextStore {
       type: row.type,
       payload: JSON.parse(row.payload_json) as unknown,
       createdAt: row.created_at
+    }));
+  }
+
+  async listEvents(options: { limit?: number; jobId?: string; type?: string } = {}): Promise<AdminEventListItem[]> {
+    const limit = Math.max(1, Math.min(options.limit ?? 50, 100));
+    const clauses: string[] = [];
+    const binds: Array<string | number> = [];
+
+    if (options.jobId) {
+      clauses.push("events.job_id = ?");
+      binds.push(options.jobId);
+    }
+
+    if (options.type) {
+      clauses.push("events.type = ?");
+      binds.push(options.type);
+    }
+
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = await this.env.DB.prepare(
+      `SELECT
+        events.job_id AS jobId,
+        jobs.title AS jobTitle,
+        jobs.status AS jobStatus,
+        events.seq,
+        events.type,
+        events.payload_json AS payloadJson,
+        events.created_at AS createdAt
+       FROM events
+       LEFT JOIN jobs ON jobs.id = events.job_id
+       ${where}
+       ORDER BY events.created_at DESC, events.seq DESC
+       LIMIT ?`
+    )
+      .bind(...binds, limit)
+      .all<{
+        jobId: string;
+        jobTitle: string | null;
+        jobStatus: string | null;
+        seq: number;
+        type: string;
+        payloadJson: string;
+        createdAt: string;
+      }>();
+
+    return (rows.results ?? []).map((row) => ({
+      jobId: row.jobId,
+      jobTitle: row.jobTitle,
+      jobStatus: row.jobStatus,
+      seq: row.seq,
+      type: row.type,
+      payload: JSON.parse(row.payloadJson) as unknown,
+      createdAt: row.createdAt
     }));
   }
 

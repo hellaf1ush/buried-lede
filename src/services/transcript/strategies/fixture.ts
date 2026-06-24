@@ -16,8 +16,7 @@ export function fixtureTranscript(videoId: string): TranscriptResult {
     language: sampleTranscript.language,
     source: {
       provider: "fixture",
-      mode: "fixture",
-      discovery: "known_fixture",
+      method: "known_fixture",
       transport: "local_fixture",
       videoId,
       language: sampleTranscript.language,

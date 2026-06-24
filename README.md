@@ -22,6 +22,12 @@ npx wrangler d1 migrations apply youtube_transcript_article_worker --local
 npm run dev
 ```
 
+一键启动：
+
+```bash
+npm run start:local
+```
+
 打开 `http://localhost:8787`。默认 `GEMINI_MODE=mock`，可本地 bypass 真实 Gemini key 限制完成完整演示。
 
 核心检查：
@@ -35,30 +41,81 @@ npm run build
 
 ## YouTube 字幕获取和处理
 
-字幕链路按模式区分：
+生产默认建议使用 `auto` 高可用字幕链路。用户不需要理解每个底层 provider；系统会按成本和真实性逐层升级，优先拿原始字幕，最后才使用 Gemini 视频理解兜底。
 
+- `auto`：高可用模式。内部依次尝试 `direct_public -> proxy_public -> browser_authenticated -> video_understanding`。
 - `fixture`：显式使用内置示例视频 `xRh2sVcNXQ8` 字幕，UI 会标注来源，不静默冒充真实字幕。
-- `direct`：先尝试 `timedtext?type=list`，再解析 watch 页面 `captionTracks`，支持公开人工字幕和公开 ASR 自动字幕。
-- `proxy`：通过 Webshare + Cloudflare TCP sockets 走 HTTP CONNECT 抓取公开 watch/caption 地址；未配置时明确返回 `proxy_unavailable`。
-- `auto`：优先直连，遇到验证码、风控或网络阻断且已配置代理时再走 proxy；不会静默降级到 fixture。
-- `gemini:fallback`：当公开字幕链路返回 `no_caption`、验证码/风控、代理失败或解析失败等可降级错误时，改用 Gemini YouTube URL 视频理解生成文章。页面和存储 source 会标注 `gemini:fallback:youtube_url_video_understanding:gemini_api`，这不是原始字幕转写。
+- `direct`：兼容/调试模式。先尝试 `timedtext?type=list`，再解析 watch 页面 `captionTracks`，最后尝试 Innertube player API，支持公开人工字幕和公开 ASR 自动字幕。
+- `proxy`：兼容/调试模式。通过 Webshare + Cloudflare TCP sockets 走 HTTP CONNECT 抓取公开 watch/caption/Innertube player 地址；未配置时明确返回 `proxy_unavailable`。
+- `video_understanding`：当公开字幕链路返回 `no_caption`、验证码/风控、代理失败或解析失败等可降级错误时，改用 Gemini YouTube URL 视频理解生成文章。页面和存储 source 会标注 `video_understanding:gemini:youtube_url_video_understanding:gemini_api:unknown`，这不是原始字幕转写。
 
-解析后字幕统一成 segment 列表和纯文本，并产出结构化 source：provider、mode、discovery、transport、language、是否 ASR、segment 数和字符数。主生成 prompt 只消费规范化后的字幕上下文。
+`auto` 的升级规则：
+
+1. `direct_public`：Worker 直连公开视频字幕，最低成本，成功后立即返回。
+2. `proxy_public`：Webshare/ISP 代理路径，解决 Cloudflare 出口 IP、地区或验证码风控；不解决登录态权限。
+3. `browser_authenticated`：Cloudflare Browser Run + Playwright，使用服务专用测试账号的 storage state，处理登录后才暴露字幕轨道的场景。
+4. `video_understanding`：Gemini YouTube URL 理解，最后兜底，严格标注为非原始字幕。
+
+解析后字幕统一成 segment 列表和纯文本，并产出结构化 `sourceAudit`。审计模型第一层区分 `transcript` 和 `video_understanding`；字幕来源再区分 `timedtext_list`、`watch_caption_tracks`、`innertube_player`、`browser_caption_tracks`、`browser_network_timedtext`、`known_fixture` 和 `cache`；传输路径区分 `direct_fetch`、`webshare_proxy`、`cloudflare_browser_run`、`local_fixture`、`kv_cache` 和 `gemini_api`。UI 会展示内容来源、字幕方法、传输路径、是否原始字幕、语言、片段数、字符数和降级原因。
 
 公开抓取边界：
 
 - 支持公开可访问且 YouTube 暴露字幕轨道的视频。
-- 不使用 YouTube 登录、Cookie、账号态、会员权限或年龄验证绕过。
-- `login_required` 表示该视频需要账号验证，公开抓取模式会停止。
+- 默认公开链路不使用用户账号、用户 Cookie 或用户密码。
+- `browser_authenticated` 只使用服务专用测试账号的预登录 storage state。不要接收或保存终端用户账号密码。
+- `login_required` 表示该视频需要账号验证；`auto` 会在 browser provider 启用且已配置会话时尝试登录态字幕链路。
 - `no_caption` 表示该视频没有公开字幕轨道；验证码/风控、代理失败或解析失败表示当前公开字幕链路不可用。这些情况可以走 Gemini YouTube URL 视频理解兜底，但输出必须标注来源，不能冒充字幕提取结果。
 - Webshare 只解决出口 IP 风控、验证码或区域网络不稳定，不绕过账号权限。
 - fixture 只用于显式演示，不能冒充真实字幕。
 
+## 登录态浏览器 provider
+
+浏览器 provider 使用 Cloudflare Browser Run 和 Cloudflare 的 Playwright fork。Wrangler 配置需要：
+
+```toml
+compatibility_flags = ["nodejs_compat"]
+
+[browser]
+binding = "MYBROWSER"
+```
+
+生产启用：
+
+```bash
+wrangler secret put YOUTUBE_BROWSER_STORAGE_STATE_JSON
+wrangler deploy --keep-vars --var BROWSER_PROVIDER_ENABLED:true --var BROWSER_MAX_DURATION_MS:45000
+```
+
+`YOUTUBE_BROWSER_STORAGE_STATE_JSON` 是 Playwright `storageState` JSON，由管理员用服务专用测试账号在本地人工登录后导出。服务不会接收用户账号密码，也不会把 cookie/storage state 返回前端或写日志。
+
+手动 smoke 流程：
+
+1. 使用测试账号在本地 Playwright/Chrome 登录 YouTube。
+2. 导出 Playwright storage state JSON。
+3. 写入 `YOUTUBE_BROWSER_STORAGE_STATE_JSON` secret。
+4. 将 `BROWSER_PROVIDER_ENABLED` 设置为 `true` 并部署。
+5. 打开 Console 系统状态，确认 `浏览器` 和 `浏览器会话` 都显示 configured/ready。
+6. 用需要登录后才能看到字幕的视频测试 `auto`。
+
+浏览器 provider 的最短路径是：打开 watch 页，解析 `ytInitialPlayerResponse`，监听 `youtubei/v1/player` 和 `timedtext` 响应；一旦拿到字幕 `baseUrl` 或 payload 就解析并关闭浏览器。
+
 ## Gemini 流式输出
 
-生产设计使用 Gemini REST `streamGenerateContent`，Worker 保存 `GEMINI_API_KEY` secret，前端永远拿不到 key。
+生产设计使用 Gemini REST `streamGenerateContent`，Worker 保存 `GEMINI_API_KEYS` secret，前端永远拿不到 key。`GEMINI_API_KEYS` 必须是 JSON 字符串数组，即使只有一个 key 也按数组配置：
+
+```json
+["AIza...primary"]
+```
+
+Worker 会在 `429`、`503` 或 `5xx` 时自动把当前 key 放入短期冷却，并尝试下一个 key。冷却标记只保存 key hash，不保存原始 key。
 
 当字幕抓取成功时，Gemini 只接收规范化后的字幕文本。当字幕抓取失败且属于可降级的公开视频字幕不可用场景时，Worker 调用 Gemini 的 YouTube URL 视频理解能力，将公开视频 URL 作为输入生成文章，并在 source 中保留原失败原因和 fallback 标记。
+
+本地 `wrangler dev` 如果 shell 里存在 `HTTP_PROXY`、`HTTPS_PROXY` 或 `ALL_PROXY`，会影响 workerd 的网络层。测试 Webshare/ISP 代理时建议这样启动：
+
+```bash
+env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy npm run dev
+```
 
 默认本地：
 
@@ -69,7 +126,7 @@ GEMINI_MODE = "mock"
 真实 Gemini 手动 smoke：
 
 ```bash
-wrangler secret put GEMINI_API_KEY
+wrangler secret put GEMINI_API_KEYS
 # 将 wrangler.toml 或部署环境变量 GEMINI_MODE 设置为 real
 npm run deploy:real
 ```
@@ -143,7 +200,7 @@ wrangler kv namespace create youtube_transcript_article_kv
 wrangler queues create youtube-transcript-article-side-tasks
 wrangler d1 migrations apply youtube_transcript_article_worker --remote
 
-wrangler secret put GEMINI_API_KEY
+wrangler secret put GEMINI_API_KEYS
 wrangler secret put ADMIN_TOKEN
 
 # 可选 Webshare

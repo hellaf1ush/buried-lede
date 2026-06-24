@@ -2,9 +2,11 @@ export type StreamEventType =
   | "job"
   | "status"
   | "requirements"
+  | "stage"
   | "delta"
   | "checkpoint"
   | "sections"
+  | "score"
   | "done"
   | "error";
 
