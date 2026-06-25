@@ -12,7 +12,9 @@ export type CaptionMode = "auto" | "service" | "fixture";
 export type LlmProvider = "gemini" | "deepseek";
 export type ToneLevel = "rigorous" | "balanced" | "lively";
 export type CaptionLanguage = { code: string; name: string; kind: "manual" | "auto" | "auto-translated" };
-export type AppView = "workspace" | "console";
+export type AppView = "workspace" | "console" | "history";
+// 本浏览器的历史生成记录（存 localStorage）：仅存轻量索引，正文按 jobId 通过快照接口拉取。
+export type HistoryEntry = { jobId: string; title: string; createdAt: number; chars: number };
 export type ProviderAttempt = {
   id: "direct_public" | "proxy_public" | "browser_authenticated" | "external_service";
   status: "success" | "failed" | "skipped";

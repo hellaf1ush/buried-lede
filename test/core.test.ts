@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { FiveWOneHSchema } from "../src/schemas/five-w-one-h";
 import { GenerationRequirementsSchema } from "../src/schemas/generation-requirements";
 import { parseSections } from "../src/services/section-parser";
-import { parseTimedText, parseVideoId, resolveTranscript } from "../src/services/youtube";
+import { parseVideoId, resolveTranscript } from "../src/services/transcript";
 import { encodeNdjson } from "../src/utils/ndjson";
 import { markdownToSafeHtml } from "../src/utils/sanitize";
 
@@ -23,13 +23,6 @@ describe("parseVideoId", () => {
 
   it("rejects non YouTube URLs", () => {
     expect(parseVideoId("https://example.com/watch?v=xRh2sVcNXQ8")).toBeNull();
-  });
-});
-
-describe("timedtext parser", () => {
-  it("normalizes caption XML", () => {
-    const segments = parseTimedText('<transcript><text start="1.2" dur="3">AI &amp; cost</text></transcript>');
-    expect(segments).toEqual([{ start: 1.2, duration: 3, text: "AI & cost" }]);
   });
 });
 

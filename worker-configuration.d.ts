@@ -20,13 +20,9 @@ interface CloudflareBindings {
   // Cloudflare Turnstile 人机验证（可选；配了 SECRET 才强制）
   TURNSTILE_SITEKEY?: string;
   TURNSTILE_SECRET?: string;
-  // 外置字幕抓取服务（阿里云香港 yt-dlp 服务）
+  // 字幕抓取自研服务（yt-dlp）
   TRANSCRIPT_SERVICE_URL?: string;
   TRANSCRIPT_SERVICE_TOKEN?: string;
-  MYBROWSER?: { fetch: typeof fetch };
-  BROWSER_PROVIDER_ENABLED?: string;
-  YOUTUBE_BROWSER_STORAGE_STATE_JSON?: string;
-  BROWSER_MAX_DURATION_MS?: string;
   // Workers AI（平台内嵌入推理）。可选：缺失时语义切片自动回退固定切片。
   // 最小接口（解耦 workers-types 版本）：只用到 run(model, {text}) → {data: 向量数组}。
   AI?: { run(model: string, inputs: { text: string[] }): Promise<{ data: number[][] }> };

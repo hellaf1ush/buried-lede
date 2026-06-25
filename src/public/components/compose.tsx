@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "preact/hooks";
 import type { CaptionMode, CommandProps, LlmProvider, ToneLevel } from "../types";
+import { STYLE_TEMPLATES } from "../constants";
 import { loadTurnstileScript } from "../lib";
 import { Icon } from "../Icon";
 
@@ -13,11 +14,11 @@ export function CommandFields({ command, submitLabel, onSubmit }: { command: Com
     none: "未检测到字幕"
   }[command.langStatus];
   const modes: Array<{ value: CaptionMode; label: string; desc: string; disabled?: boolean }> = [
-    { value: "auto", label: "自动（推荐）", desc: "优先用香港服务抓真实字幕；失败则回退 Gemini 直接理解视频。" },
+    { value: "auto", label: "自动（推荐）", desc: "优先用自研服务抓真实字幕；失败则回退 Gemini 直接理解视频。" },
     {
       value: "service",
-      label: "香港服务",
-      desc: "经香港服务器 + ISP 代理抓真实字幕，适用任意有字幕的视频。首次较慢，之后走 7 天缓存。",
+      label: "自研服务",
+      desc: "经自研服务器 + ISP 代理抓真实字幕，适用任意有字幕的视频。首次较慢，之后走 7 天缓存。",
       disabled: !command.serviceAvailable
     },
     { value: "fixture", label: "示例字幕", desc: "内置演示视频的字幕，离线可用、最快，用于稳定演示。" }
@@ -43,6 +44,20 @@ export function CommandFields({ command, submitLabel, onSubmit }: { command: Com
       <div className="fieldBlock">
         <label htmlFor="generation-request">生成要求（自由文本，自动注入并做安全隔离）</label>
         <textarea className="ta" id="generation-request" name="generationRequest" value={command.generationRequest} onInput={(event) => command.onRequirement(event.currentTarget.value)} />
+        <div className="tplRow">
+          <span className="tplHint">风格模板</span>
+          {STYLE_TEMPLATES.map((tpl) => (
+            <button
+              key={tpl.label}
+              type="button"
+              className={command.generationRequest === tpl.value ? "tplBtn active" : "tplBtn"}
+              onClick={() => command.onRequirement(tpl.value)}
+              title={tpl.value}
+            >
+              {tpl.label}
+            </button>
+          ))}
+        </div>
       </div>
 
       <div className="optionGrid">

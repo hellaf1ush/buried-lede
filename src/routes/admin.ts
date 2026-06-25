@@ -2,8 +2,8 @@ import { Hono } from "hono";
 import type { Env } from "../env";
 import { createContextStore } from "../services/context-store";
 import { parseGeminiApiKeys } from "../services/gemini-key-pool";
-import { externalServiceAvailable } from "../services/transcript/strategies/external-service";
-import { resolveTranscript } from "../services/youtube";
+import { externalServiceAvailable, fetchExternalServiceMetadata } from "../services/transcript/strategies/external-service";
+import { resolveTranscript } from "../services/transcript";
 import type { CaptionMode, TranscriptProviderAttempt } from "../services/transcript";
 import { AppError, toAppError } from "../utils/errors";
 
@@ -59,9 +59,19 @@ adminRoutes.get("/admin/transcript", async (c) => {
     return c.json({ error: "invalid_mode", message: `mode 必须是 ${captionModes.join(" / ")}` }, 400);
   }
 
+  // full=1：额外返回完整 segments + 视频章节（metadata），用于诊断与离线 fixture 烧录。
+  const full = c.req.query("full") === "1";
   const startedAt = Date.now();
   try {
     const result = await resolveTranscript(v, modeParam, c.env);
+    let chapters: Array<{ start: number; end: number; title: string }> = [];
+    if (full && externalServiceAvailable(c.env)) {
+      try {
+        chapters = (await fetchExternalServiceMetadata(result.videoId, c.env)).chapters;
+      } catch {
+        /* metadata 拿不到不影响诊断 */
+      }
+    }
     return c.json({
       ok: true,
       mode: modeParam,
@@ -75,7 +85,7 @@ adminRoutes.get("/admin/transcript", async (c) => {
       method: result.source.method,
       stats: result.stats,
       attempts: result.source.attempts ?? [],
-      textPreview: result.text.slice(0, 20000)
+      ...(full ? { segments: result.segments, chapters } : { textPreview: result.text.slice(0, 20000) })
     });
   } catch (error) {
     const appError = toAppError(error);

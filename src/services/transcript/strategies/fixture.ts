@@ -1,9 +1,23 @@
 import { sampleTranscript } from "../../../fixtures/xRh2sVcNXQ8";
 import { AppError } from "../../../utils/errors";
 import type { TranscriptResult } from "../types";
+import type { VideoMetadata } from "./external-service";
 import { buildTranscriptResult } from "./shared";
 
 export const fixtureVideoId = sampleTranscript.videoId;
+
+// 内置演示视频的 metadata（含真实章节）——让示例字幕也走章节对齐两级输出，离线复现完整效果。
+export function fixtureMetadata(): VideoMetadata {
+  return {
+    videoId: sampleTranscript.videoId,
+    title: sampleTranscript.title,
+    channel: null,
+    uploader: null,
+    durationSeconds: sampleTranscript.segments.at(-1)?.start ?? null,
+    description: sampleTranscript.description,
+    chapters: sampleTranscript.chapters
+  };
+}
 
 export function fixtureTranscript(videoId: string): TranscriptResult {
   if (videoId !== fixtureVideoId) {

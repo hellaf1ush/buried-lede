@@ -134,6 +134,11 @@ button{color:inherit}
 .inp,.ta,select.sel{width:100%;padding:12px 14px;border-radius:12px;border:1px solid var(--stroke);background:rgba(0,0,0,.25);color:var(--text);font-size:13.5px;font-family:var(--font-ui);transition:.2s var(--ease);outline:none}
 .inp:focus,.ta:focus,select.sel:focus{border-color:var(--emerald-2);box-shadow:0 0 0 3px var(--emerald-soft);background:rgba(0,0,0,.35)}
 .ta{resize:vertical;min-height:70px;line-height:1.6}
+.tplRow{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin-top:9px}
+.tplHint{font-size:11px;color:var(--faint);margin-right:2px}
+.tplBtn{padding:5px 11px;border-radius:999px;border:1px solid var(--stroke-2);background:var(--glass-2);color:var(--muted);font-size:12px;font-weight:500;cursor:pointer;transition:.18s var(--ease)}
+.tplBtn:hover{color:var(--text);border-color:var(--emerald-2)}
+.tplBtn.active{color:var(--emerald);border-color:rgba(61,220,151,.45);background:var(--emerald-soft)}
 select.sel{appearance:none;cursor:pointer;padding-right:34px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%239aa1ab' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M8 10l4 4 4-4'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 12px center}
 select.sel:disabled{opacity:.5;cursor:wait}
 select.sel optgroup{color:var(--muted);background:var(--graphite)}
@@ -440,3 +445,20 @@ select.sel option{color:var(--text);background:var(--graphite)}
 .stripStep.active{background:linear-gradient(90deg,var(--text) 25%,var(--emerald) 50%,var(--text) 75%);background-size:200% 100%;-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;animation:flowText 2s linear infinite}
 .stripStep.active .sd{background:var(--emerald);box-shadow:0 0 0 3px var(--emerald-soft),0 0 10px var(--emerald);animation:pulse 1.2s infinite;-webkit-text-fill-color:initial}
 @keyframes flowText{from{background-position:120% 0}to{background-position:-120% 0}}
+
+/* —— 历史报告页 —— */
+.historyPage{padding:26px 30px 40px;gap:0}
+.historyHead{max-width:1040px;margin:0 auto 20px;width:100%}
+.historyHead h2{font-family:var(--font-read);font-size:24px;font-weight:600;letter-spacing:-.01em}
+.historyHead p{font-size:13px;color:var(--muted);margin-top:6px;line-height:1.6}
+.historyGrid{max-width:1040px;margin:0 auto;width:100%;display:grid;grid-template-columns:repeat(auto-fill,minmax(252px,1fr));gap:13px}
+.historyCard{position:relative;display:flex;flex-direction:column;gap:12px;padding:16px 16px 14px;border-radius:14px;border:1px solid var(--stroke);background:var(--glass);color:var(--text);text-align:left;cursor:pointer;transition:.2s var(--ease);animation:fadeUp .35s var(--ease)}
+.historyCard:hover{border-color:var(--emerald-2);background:var(--glass-2);transform:translateY(-2px)}
+.historyCard .hcTitle{font-family:var(--font-read);font-size:15px;font-weight:600;line-height:1.4;color:#f1efe8;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.historyCard .hcMeta{display:flex;align-items:center;justify-content:space-between;gap:10px;font-family:var(--font-mono);font-size:11px;color:var(--faint);margin-top:auto}
+.historyCard .hcDel{position:absolute;top:8px;right:10px;width:22px;height:22px;border-radius:7px;display:grid;place-items:center;color:var(--faint);font-size:16px;line-height:1;opacity:0;transition:.18s}
+.historyCard:hover .hcDel{opacity:1}
+.historyCard .hcDel:hover{background:var(--glass-3);color:var(--text)}
+.historyDetailTop{display:flex;align-items:center;gap:12px;max-width:1040px;width:100%;margin:0 auto 10px;padding-bottom:10px;border-bottom:1px solid var(--stroke);flex-wrap:wrap}
+.historyDetailTop .hdTitle{font-family:var(--font-read);font-size:16px;font-weight:600}
+.historyDetailTop .hdId{font-family:var(--font-mono);font-size:11px;color:var(--faint)}

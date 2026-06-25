@@ -2,6 +2,7 @@
 
 输入一个有字幕的 YouTube 链接，抓取字幕，调用 LLM **流式**生成一篇排版清晰的中文「对话/报告」文章，并支持章节级 **5W1H** 总结。部署在 Cloudflare Worker 上，全程网页实时渲染。
 
+- 📐 **完整技术方案**：[plan.md](plan.md) — 产品定位 · 架构/数据流/分层图 · 长文理解 · 关键取舍 · 商业化演进（本 README 是速览，plan.md 是工程全貌）
 - **在线地址**：https://youtube-transcript-article-worker.pt7ace.workers.dev
 - **GitHub 仓库**：`<填你的仓库地址>`
 - **题目示例视频**：https://www.youtube.com/watch?v=xRh2sVcNXQ8 （Marc Andreessen · a16z）
@@ -17,7 +18,7 @@
    │  POST /api/generate           ← NDJSON 流式
    ▼
 Cloudflare Worker (Hono)
-   ├─ 字幕层    resolveTranscript → 境外 yt-dlp 微服务 / fixture / Gemini 视频理解兜底
+   ├─ 字幕层    resolveTranscript → yt-dlp 自研服务 / fixture / Gemini 视频理解兜底
    ├─ 画像层    profileContent     → 对话体 / 报告体 + 章节骨架（LLM 分类 + 客观门控）
    ├─ 生成层    runArticlePipeline → Distill→Chunk→Map/Refine→Plan→逐段流式 Write
    ├─ 自检层    judgeArticle       → 四维打分 + 改进建议（LLM-as-Judge）
@@ -39,12 +40,12 @@ Cloudflare Worker (Hono)
 
 ## 1. YouTube 字幕：如何获取与处理
 
-**遇到的真实问题**：Cloudflare Worker 的 `fetch` 不支持配置代理；Worker 出口 IP 又常被 YouTube 风控/验证码拦；而把抓取放回大陆机器（上海阿里云）时，直连和明文代理都被 GFW 封死。逐一验证后结论是：**在 Worker 里直接抓 YouTube 不可靠**。
+**遇到的真实问题**：Cloudflare Worker 的 `fetch` 不支持配置代理；Worker 出口 IP 又常被 YouTube 风控/验证码拦；而把抓取放回国内服务器时，直连和明文代理都被 GFW 封死。逐一验证后结论是：**在 Worker 里直接抓 YouTube 不可靠**。
 
-**取舍**：把「重」的 YouTube 抽取下沉到一台**境外（香港）的 yt-dlp 微服务**，由它在能正常出网+挂代理的环境里完成字幕/元数据抓取，Worker 只消费规范化后的结果。三种来源：
+**取舍**：把「重」的 YouTube 抽取下沉到一台**自研的 yt-dlp 服务**，由它在能正常出网+挂代理的环境里完成字幕/元数据抓取，Worker 只消费规范化后的结果。三种来源：
 
-- **`fixture`**：内置题目视频的示例字幕，离线稳定，保证 demo 必成（题目建议的硬编码兜底）。
-- **`service` / `auto`**：调用境外 yt-dlp 服务（`TRANSCRIPT_SERVICE_URL`），拿到 `segments`（带时间戳）+ `metadata`（标题、描述、**章节**），KV 缓存 24h。
+- **`fixture`**：内置题目视频的**真实完整字幕 + 章节**（硬编码，离线稳定，保证 demo 必成），可离线复现完整的章节对齐两级输出。
+- **`service` / `auto`**：调用yt-dlp 自研服务（`TRANSCRIPT_SERVICE_URL`），拿到 `segments`（带时间戳）+ `metadata`（标题、描述、**章节**），KV 缓存 24h。
 - **Gemini 视频理解兜底**：当字幕链路返回可降级错误（`no_caption`/验证码/代理失败/解析失败）且 provider 是 Gemini 时，改用 Gemini 的 YouTube URL 视频理解直接生成——但**来源审计会明确标注为「非原始字幕」，绝不冒充转写**。
 
 **处理**：统一成 `segment` 列表 + 纯文本，并产出结构化 `sourceAudit`（方法 / 传输路径 / 是否原始字幕 / 语言 / 片段数 / 字符数 / 降级原因），在 UI「来源审计」面板透明展示。视频的真实**章节时间戳**会被保留，作为后续章节对齐生成的骨架。
@@ -117,7 +118,7 @@ POST /api/sections/:sectionId/5w1h     body: {"jobId":"job_..."}
 ## 5. 主要工程取舍与亮点
 
 - **单 Worker + 主生成不进队列**：流式实时性是体验核心，排队会破坏「生成一点看一点」。并发压力交给上面的并发闸 + DO 上限，而非异步队列。
-- **字幕抽取下沉到境外微服务**：是对「CF Worker fetch 无代理 + 出口风控 + GFW」三重现实的工程判断，不是架构能力不足。
+- **字幕抽取下沉到自研微服务**：是对「CF Worker fetch 无代理 + 出口风控 + GFW」三重现实的工程判断，不是架构能力不足。
 - **内容画像决定排版**：`profileContent` 用 LLM 分类 + **客观门控**（有问答结构/单嘉宾才走对话体）决定 dialogue / report，**置信度不足即安全回退报告体**——避免「猜错说话人=标错」。
 - **砍掉说话人音色识别**：评估后认为纯字幕下不可靠、且易引入臆造，主动放弃，改为「主持人 / 嘉宾名」的安全归属。宁可信息略少，不可错误归属。
 - **可证伪的质量闭环**：内置 `eval` 评测台（`npm run eval`），用 grounded faithfulness（对全文字幕核对，抓臆造）、确定性指标、判别力测试（注入错误看分数是否下降）给生成质量提供**论据**，而非自说自话；线上每篇生成也有 LLM-as-Judge 四维自检分。
@@ -154,7 +155,7 @@ wrangler d1 migrations apply youtube_transcript_article_worker --remote
 wrangler secret put GEMINI_API_KEYS         # JSON 数组，如 ["AIza..."]
 wrangler secret put DEEPSEEK_API_KEY        # 可选：备用 provider
 wrangler secret put ADMIN_TOKEN             # 控制台
-wrangler secret put TRANSCRIPT_SERVICE_URL  # 境外 yt-dlp 服务
+wrangler secret put TRANSCRIPT_SERVICE_URL  # yt-dlp 自研服务
 wrangler secret put TRANSCRIPT_SERVICE_TOKEN
 wrangler secret put TURNSTILE_SECRET        # 可选：人机验证
 # 部署（把 wrangler.toml 里的 database_id / KV id 填成真实值后）
@@ -162,4 +163,4 @@ npm run deploy            # mock 演示
 npm run deploy:real       # 真实 Gemini（--var GEMINI_MODE:real）
 ```
 
-> 免费/付费边界：Workers / D1 / KV / Durable Object / Workers AI 均可从免费额度起步；Gemini AI Studio key 免费层有额度限制；境外字幕服务与 Webshare 代理是可选增强，未配置时 `fixture` 演示仍可用。
+> 免费/付费边界：Workers / D1 / KV / Durable Object / Workers AI 均可从免费额度起步；Gemini AI Studio key 免费层有额度限制；自研字幕服务与 Webshare 代理是可选增强，未配置时 `fixture` 演示仍可用。

@@ -15,13 +15,13 @@ import { assertRateLimit } from "../services/rate-limit";
 import { normalizeRequirements } from "../services/requirement-normalizer";
 import { parseSections } from "../services/section-parser";
 import type { CaptionMode, TranscriptProviderAttempt } from "../services/transcript";
-import { resolveTranscript } from "../services/youtube";
-import { parseVideoId } from "../services/transcript";
+import { parseVideoId, resolveTranscript } from "../services/transcript";
 import {
   externalServiceAvailable,
   fetchExternalServiceLanguages,
   fetchExternalServiceMetadata
 } from "../services/transcript/strategies/external-service";
+import { fixtureMetadata } from "../services/transcript/strategies/fixture";
 import { profileContent, type ContentProfile } from "../services/llm/profile";
 import { acquireSlot, releaseSlot } from "../services/concurrency";
 import {
@@ -153,9 +153,11 @@ generateRoutes.post("/generate", async (c) => {
               : willCallRealApi(provider, c.env) && (forceMode === "quick" || forceMode === "deep" || shouldUsePipeline(transcript));
           if (usePipeline) {
             // 取视频 metadata（description + 章节）；非致命，拿不到就走无章节兜底。
+            // 示例字幕（fixture）用内置 metadata（含真实章节）→ 离线也能走章节对齐两级输出。
             let metadata = null;
             try {
-              if (externalServiceAvailable(c.env)) metadata = await fetchExternalServiceMetadata(transcript.videoId, c.env);
+              if (captionMode === "fixture") metadata = fixtureMetadata();
+              else if (externalServiceAvailable(c.env)) metadata = await fetchExternalServiceMetadata(transcript.videoId, c.env);
             } catch {
               /* metadata 失败不影响生成 */
             }

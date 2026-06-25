@@ -1,6 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
-import type { AppErrorView, ContentSourceAudit, SavedPartial, SectionSummary } from "./types";
-import { partialStorageKey } from "./constants";
+import type { AppErrorView, ContentSourceAudit, HistoryEntry, SavedPartial, SectionSummary } from "./types";
+import { historyStorageKey, partialStorageKey } from "./constants";
 
 // 从流式 markdown 实时解析章节标题（## 开头，跳过一级 # 总标题）——用于目录/5W1H「生成一部分展示一部分」。
 // 章节标题在管线里是整块 yield（一个 delta），不会出现半截标题；故可放心边写边解析。
@@ -98,6 +98,30 @@ export function loadSavedPartial(): SavedPartial | null {
 
 export function savePartial(partial: SavedPartial) {
   localStorage.setItem(partialStorageKey, JSON.stringify(partial));
+}
+
+// —— 本浏览器历史记录（localStorage 索引；正文按 jobId 拉快照）——
+export function loadHistory(): HistoryEntry[] {
+  try {
+    const raw = localStorage.getItem(historyStorageKey);
+    const parsed = raw ? (JSON.parse(raw) as HistoryEntry[]) : [];
+    return Array.isArray(parsed) ? parsed.filter((e) => e && e.jobId) : [];
+  } catch {
+    return [];
+  }
+}
+
+// 生成完成后追加一条（去重、置顶、最多保留 50 条）。
+export function pushHistory(entry: HistoryEntry): HistoryEntry[] {
+  const next = [entry, ...loadHistory().filter((e) => e.jobId !== entry.jobId)].slice(0, 50);
+  localStorage.setItem(historyStorageKey, JSON.stringify(next));
+  return next;
+}
+
+export function removeHistory(jobId: string): HistoryEntry[] {
+  const next = loadHistory().filter((e) => e.jobId !== jobId);
+  localStorage.setItem(historyStorageKey, JSON.stringify(next));
+  return next;
 }
 
 export function formatPayload(payload: unknown): string {

@@ -15,11 +15,6 @@ GEMINI_MODE = "real"
 TRANSCRIPT_SERVICE_URL = "https://yt-caption.cyberconsole.top"
 # Turnstile 人机验证（sitekey 公开可提交；secret 走 `wrangler secret put TURNSTILE_SECRET`）
 TURNSTILE_SITEKEY = "0x4AAAAAADqb1E-T7kMtXuBO"
-BROWSER_PROVIDER_ENABLED = "false"
-BROWSER_MAX_DURATION_MS = "45000"
-
-[browser]
-binding = "MYBROWSER"
 
 # Workers AI：平台内嵌入推理（bge-m3 多语言），用于长文 Map 路径的语义切片。
 # 平台内调用、无外部 key、不出网；免费额度 10k neurons/天 ≈ 千余条视频/天。
@@ -36,7 +31,7 @@ migrations_dir = "migrations"
 binding = "ARTICLE_KV"
 id = "9ffa29a67a3d46fe9b76bf0f5b325006"
 
-# 全局并发上限（背压 L3）：单个 DO 做原子计数，保护下游 LLM/香港服务不被洪峰打挂。
+# 全局并发上限（背压 L3）：单个 DO 做原子计数，保护下游 LLM/自研字幕服务不被洪峰打挂。
 [[durable_objects.bindings]]
 name = "CONCURRENCY"
 class_name = "ConcurrencyLimiter"

@@ -9,8 +9,6 @@
     "deploy:real": "npm run build && wrangler deploy --keep-vars --var GEMINI_MODE:real",
     "dev": "npm run build && wrangler dev --local",
     "eval": "vitest run test/eval.test.ts",
-    "eval:judge": "node scripts/eval-judge-placeholder.mjs",
-    "smoke:playwright": "node scripts/playwright-smoke.mjs",
     "start:local": "bash scripts/start-local.sh",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"

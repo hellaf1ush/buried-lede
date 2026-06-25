@@ -22,14 +22,15 @@ import type {
   StreamEvent,
   ToneLevel
 } from "./types";
-import { adminTokenKey, AUTH_ERROR_CODES, partialStorageKey, PIPELINE_KEYS, TIMELINE, WRITE_IDX } from "./constants";
-import { loadSavedPartial, parseLiveSections, parseSourceAudit, savePartial, toAppErrorView } from "./lib";
+import { adminTokenKey, AUTH_ERROR_CODES, partialStorageKey, PIPELINE_KEYS, STYLE_TEMPLATES, TIMELINE, WRITE_IDX } from "./constants";
+import { loadSavedPartial, parseLiveSections, parseSourceAudit, pushHistory, savePartial, toAppErrorView } from "./lib";
 import { Icon } from "./Icon";
 import { Toast, TopBar } from "./components/shell";
 import { ComposeCard, ComposeOverlay } from "./components/compose";
 import { ErrorStrip, ProgressStrip, ScoreStrip, SuggestPop, SummaryBar, Theater } from "./components/generation";
 import { SideAudit, SideFiveW, SideTranscript, SideUnderstanding, Studio } from "./components/reading";
 import { ConsolePage, LoginModal } from "./components/console";
+import { HistoryPage } from "./components/history";
 
 function App() {
   const [view, setView] = useState<AppView>("workspace");
@@ -80,6 +81,7 @@ function App() {
         health={health}
         adminAuthed={adminAuthed}
         onWorkspace={() => setView("workspace")}
+        onHistory={() => setView("history")}
         onConsole={() => (adminAuthed ? setView("console") : setShowLogin(true))}
         onLogin={() => setShowLogin(true)}
         onLogout={logout}
@@ -92,6 +94,8 @@ function App() {
           notify={notify}
           onOpenWorkspace={() => setView("workspace")}
         />
+      ) : view === "history" ? (
+        <HistoryPage notify={notify} onOpenWorkspace={() => setView("workspace")} />
       ) : (
         <WorkspacePage capabilities={capabilities} health={health} notify={notify} />
       )}
@@ -104,8 +108,8 @@ function App() {
 
 function WorkspacePage({ capabilities, health, notify }: { capabilities: Capabilities | null; health: Health | null; notify: Notify }) {
   const [youtubeUrl, setYoutubeUrl] = useState("https://www.youtube.com/watch?v=xRh2sVcNXQ8");
-  const [generationRequest, setGenerationRequest] = useState("写给 AI 产品经理，深度商业杂志风格");
-  const [captionMode, setCaptionMode] = useState<CaptionMode>("fixture");
+  const [generationRequest, setGenerationRequest] = useState(STYLE_TEMPLATES[0].value);
+  const [captionMode, setCaptionMode] = useState<CaptionMode>("auto");
   const [provider, setProvider] = useState<LlmProvider>("gemini");
   const [tone, setTone] = useState<ToneLevel>("balanced");
   const [outputLang, setOutputLang] = useState("中文");
@@ -268,6 +272,11 @@ function WorkspacePage({ capabilities, health, notify }: { capabilities: Capabil
           setPipelineStage(null);
           localStorage.removeItem(partialStorageKey);
           setSavedPartial(null);
+          // 计入本浏览器历史（仅存轻量索引，正文按 jobId 从快照接口拉取）。
+          if (event.jobId && nextMarkdown.trim()) {
+            const title = String(event.payload.articleTitle ?? "").trim() || nextMarkdown.match(/^#\s+(.+)$/m)?.[1]?.trim() || "未命名报告";
+            pushHistory({ jobId: event.jobId, title, createdAt: Date.now(), chars: Number(event.payload.chars ?? nextMarkdown.length) });
+          }
           const failed = Number(event.payload.failedSections ?? 0);
           if (event.payload.degraded && failed > 0) {
             notify(`报告已生成，但有 ${failed} 节因限流/网络失败，可点「重新生成」重试`);

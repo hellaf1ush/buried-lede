@@ -18,6 +18,7 @@ export function TopBar(props: {
   health: Health | null;
   adminAuthed: boolean;
   onWorkspace: () => void;
+  onHistory: () => void;
   onConsole: () => void;
   onLogin: () => void;
   onLogout: () => void;
@@ -37,6 +38,9 @@ export function TopBar(props: {
       <nav className="topNav" aria-label="Primary">
         <button className={props.view === "workspace" ? "navItem active" : "navItem"} onClick={props.onWorkspace} type="button">
           <Icon name="workspace" /> 工作台
+        </button>
+        <button className={props.view === "history" ? "navItem active" : "navItem"} onClick={props.onHistory} type="button">
+          <Icon name="history" /> 历史
         </button>
         <button className={props.view === "console" ? "navItem active" : "navItem"} onClick={props.onConsole} type="button">
           <Icon name="console" /> 控制台
