@@ -1,7 +1,11 @@
 // 轻量 Markdown → 安全 HTML。所有文本内容先 escapeHtml，再放进我们自己生成的结构标签，
 // 故不引入注入风险。支持：#–#### 标题、有序/无序列表、表格、blockquote、粗体/斜体/行内代码。
 export function markdownToSafeHtml(markdown: string): string {
-  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  const lines = markdown
+    .replace(/\r\n/g, "\n")
+    // 渲染兜底：去掉模型偶发的注音/旁白括注（如「（拼写为 K-i-m-i）」「（原文…）」），提示词已禁，这里再清一道。
+    .replace(/[（(](?:拼写为|拼作|原文|英文原文|spelled)[^）)]{0,24}[）)]/gi, "")
+    .split("\n");
   const html: string[] = [];
   let paragraph: string[] = [];
 

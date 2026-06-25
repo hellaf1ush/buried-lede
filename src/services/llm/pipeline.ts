@@ -556,9 +556,11 @@ const MIN_CHAPTERS_FOR_ALIGNMENT = 3;
 const CHAPTER_SLICE_CHAR_CAP = 16000;
 
 const SYSTEM_CHAPTER_PLAN = [
-  "你给一组视频章节起编辑化小标题，并起一个文章总标题。只输出 JSON {title, headings:[]}。",
-  "headings 与输入章节**一一对应、顺序一致、数量相同**；每个是简洁有力的小标题（可意译，别直译英文原题）。",
-  "title 是文章主标题。语言遵循【输出语言】指示；体现 Spec 的风格/受众。"
+  "你为一组视频章节做编辑化版式规划：起文章总标题，并把**按顺序连续**的若干章归并成几个有「篇章感」的主题大章。只输出 JSON {title, sections:[{heading, newGroup}]}。",
+  "sections 与输入章节**一一对应、顺序一致、数量相同**；每项：heading=该章简洁有力的小标题（可意译，别直译英文原题）。",
+  "**newGroup（主题大章边界）**：仅当本章是一个**新主题大章的开端**时，填这个大章的标题；否则填空字符串（表示延续上一个大章）。**第 1 章必须填 newGroup**。全片约 4–6 个大章（即约 4–6 处非空 newGroup）。",
+  "大章按章节自然顺序**只向前推进、不回头复用**之前出现过的主题（每个大章是一段连续的章节）。大章标题用「主题词：副标题」式编辑化短语（如「地缘博弈：中美竞速下的AI冷战」），克制、贴题、不浮夸、不堆形容词、不带营销腔。",
+  "title=文章主标题：克制、贴合主旨，可呼应贯穿全片的核心母题（若有反复出现的主线/关键问题），但不夸张、不堆砌形容词。语言遵循【输出语言】指示；体现 Spec 的风格/受众。"
 ].join("\n");
 
 // 写入阶段安全边界（最高优先级，防无理/有害 prompt 绕过）。
@@ -571,19 +573,22 @@ const WRITE_SAFETY = [
 
 const SYSTEM_WRITE_DIALOGUE = [
   "你把一段访谈字幕整理成【问答对话体】正文，输出语言遵循【输出语言】指示。",
-  "格式：提问方每轮用 `**<hostLabel>：**` 开头（问题精简到一句话），回答方每轮用 `**<guestLabel>：**` 开头，每轮之间空行。",
+  "格式：提问方每轮用 `**<hostLabel>：**` 开头（问题精简到一句话），回答方每轮用 `**<guestLabel>：**` 开头，每轮之间空行。**说话人标签必须与其后的话在同一行**（`**主持人：** 内容…`），标签后不要换行或空行。",
+  "**只依据 <chunk> 字幕**：不要用背景知识补全字幕未点名的人物、机构、年份、数字（字幕只给姓氏就别补全名、别添另一位合作者）；宁可不写也不臆造。",
+  "**整句必须是纯目标语言**：英文形容词/动词/名词一律翻译（如 cynical→愤世嫉俗、by the drink→按量计费），只有专名/产品/公司/人名可保留原文（token 这类通用技术词可照用）。**严禁注音/旁白括注**：不要写「（拼写为 K-i-m-i）」「（原文…）」「（spelled…）」——产品名直接写（如 Kimi），不解释拼法。",
   "**默认要求：提炼，不要复述。** 每个回答只保留核心论点 + 关键事实/数字/专名，删掉重复、口语赘述、跑题展开、冗长举例与铺陈背景——你是编辑做蒸馏，不是逐句清洗字幕。",
   "但**提炼 ≠ 电报式压缩**：要用**完整、自然、连贯的句子**表达，读起来像一篇打磨过的访谈稿，不是要点笔记或断点短语。**专有名词一律用全称、不要口语缩略**（如「人体冷冻技术」不要缩成「被冻」、产品/公司/人名照写）；关键数字与立场逐字保留。删的是冗余，不是把话说短、说碎。",
   "篇幅默认每答约 150–350 字、聚焦 1–3 个要点；**以 Spec 篇幅与用户要求为准**——Spec=详尽 或用户要求展开则加长，要求极简才更短（用户明确要求 > 此默认）。并列要点才用有序列表。",
-  "只基于本段 <chunk>；**不要以任何形式复述本节标题（包括 ## 或加粗）**；直接从第一轮问答开始，不要前言、不要复述规则。",
+  "只基于本段 <chunk>；**不要以任何形式复述本节标题（包括 ##/### 或加粗）**；直接从第一轮问答开始，不要前言、不要复述规则。",
   WRITE_SAFETY
 ].join("\n");
 
 const SYSTEM_WRITE_CHAPTER_REPORT = [
   "你把一段视频字幕整理成报告体正文（连续段落，非对话），输出语言遵循【输出语言】指示。",
+  "**只依据 <chunk> 字幕**：不要用背景知识补全字幕未点名的人物、机构、年份、数字；宁可不写也不臆造。**全部用目标语言书写，不要夹杂未翻译英文词**（专名可保留原文），不要加拼写注音或「（原文…）」旁白。",
   "**默认提炼，不要复述**：只保留核心论点 + 关键事实/数字/专名，删掉重复/口语赘述/跑题展开/冗长铺陈。",
   "但**提炼 ≠ 电报式压缩**：用完整、自然、连贯的句子成段，读起来像打磨过的报道，不是要点笔记；**专有名词用全称、不要口语缩略**（如「人体冷冻技术」不要缩成「被冻」），数字与立场逐字保留。本节默认约 250–450 字，**以 Spec 篇幅与用户要求为准**（要求详尽则加长，用户明确要求 > 默认）。",
-  "忠实字幕、不臆造、提炼通顺；枚举点可用有序列表。只基于本段 <chunk>；**不要以任何形式复述本节标题（包括 ## 或加粗）**、不要前言。",
+  "忠实字幕、不臆造、提炼通顺；枚举点可用有序列表。只基于本段 <chunk>；**不要以任何形式复述本节标题（包括 ##/### 或加粗）**、不要前言。",
   WRITE_SAFETY
 ].join("\n");
 
@@ -596,7 +601,9 @@ function sliceByChapter(segments: TranscriptSegment[], chapter: VideoChapter): s
   return text.slice(0, CHAPTER_SLICE_CHAR_CAP);
 }
 
-// 给章节起编辑化中文标题 + 文章总标题。失败则用原章节标题兜底。
+// 章节编辑化规划：文章总标题 + 每章小标题 + 主题大章「边界」（newGroup 非空=新大章开端）。
+// 用边界而非组名 → 大章天然连续、不会出现非相邻同名大章重复。失败则用原章节标题兜底（无分组）。
+type ChapterPlan = { title: string; sections: Array<{ heading: string; newGroup: string }> };
 async function planChapters(
   chapters: VideoChapter[],
   spec: GenerationSpec,
@@ -604,18 +611,34 @@ async function planChapters(
   provider: ProviderName,
   temp: number,
   env: Env
-): Promise<{ title: string; headings: string[] }> {
-  const fallback = { title: "视频内容整理", headings: chapters.map((c) => c.title) };
+): Promise<ChapterPlan> {
+  const fallback: ChapterPlan = { title: "视频内容整理", sections: chapters.map((c) => ({ heading: c.title, newGroup: "" })) };
   try {
     const user = `${languageDirective(outputLang)}\n${specBlock(spec)}\n<chapters>\n${chapters.map((c, i) => `${i + 1}. ${c.title}`).join("\n")}\n</chapters>`;
     const schema = {
       type: "OBJECT",
-      properties: { title: { type: "STRING" }, headings: { type: "ARRAY", items: { type: "STRING" } } },
-      required: ["title", "headings"]
+      properties: {
+        title: { type: "STRING" },
+        sections: {
+          type: "ARRAY",
+          items: {
+            type: "OBJECT",
+            properties: { heading: { type: "STRING" }, newGroup: { type: "STRING" } },
+            required: ["heading", "newGroup"]
+          }
+        }
+      },
+      required: ["title", "sections"]
     };
-    const out = (await generateJson(provider, SYSTEM_CHAPTER_PLAN, user, schema, temp, env)) as { title?: string; headings?: string[] };
-    const headings = Array.isArray(out.headings) && out.headings.length === chapters.length ? out.headings.map(String) : fallback.headings;
-    return { title: out.title ? String(out.title) : fallback.title, headings };
+    const out = (await generateJson(provider, SYSTEM_CHAPTER_PLAN, user, schema, temp, env)) as {
+      title?: string;
+      sections?: Array<{ heading?: string; newGroup?: string }>;
+    };
+    const sections =
+      Array.isArray(out.sections) && out.sections.length === chapters.length
+        ? out.sections.map((s, i) => ({ heading: String(s.heading || chapters[i].title), newGroup: String(s.newGroup || "") }))
+        : fallback.sections;
+    return { title: out.title ? String(out.title) : fallback.title, sections };
   } catch {
     return fallback;
   }
@@ -668,19 +691,38 @@ async function* runChapterAligned(
   onStage({ stage: "plan", label: useDialogue ? "对话体·章节对齐" : "报告体·章节对齐" });
   const plan = await planChapters(chapters, spec, resolvedLang, provider, lowTemp + 0.1, env);
 
+  // 两级层级（篇章感）：newGroup 非空=新主题大章（##）开端，每章作小节（###）。
+  // 边界数 = 非空 newGroup 数；仅当 2 ≤ 边界数 ≤ 70%章节 才用两级，否则回退扁平（每章一个 ##）。
+  const boundaryCount = plan.sections.filter((s) => s.newGroup.trim()).length;
+  const useGroups = boundaryCount >= 2 && boundaryCount <= Math.ceil(chapters.length * 0.7);
+
   yield `# ${plan.title}\n\n`;
   let prevTail = "";
   let failedChapters = 0;
+  let groupOpened = false;
   for (let i = 0; i < chapters.length; i += 1) {
     const slice = sliceByChapter(transcript.segments, chapters[i]);
-    onStage({ stage: "write", done: i, total: chapters.length, label: plan.headings[i] });
+    const sec = plan.sections[i] ?? { heading: chapters[i].title, newGroup: "" };
+    onStage({ stage: "write", done: i, total: chapters.length, label: sec.heading });
     if (!slice.trim()) continue; // 该章节无字幕（如纯片头）→ 跳过
-    yield `## ${plan.headings[i]}\n\n`;
+    if (useGroups) {
+      const ng = sec.newGroup.trim();
+      if (ng) {
+        yield `## ${ng}\n\n`; // 新主题大章（## → 进 TOC / 5W1H）；边界保证连续、不重复
+        groupOpened = true;
+      } else if (!groupOpened) {
+        yield `## ${sec.heading}\n\n`; // 兜底：首章未给 newGroup → 用其小标题开一章
+        groupOpened = true;
+      }
+      yield `### ${sec.heading}\n\n`; // 小节（### → 不进 TOC，纯版式）
+    } else {
+      yield `## ${sec.heading}\n\n`;
+    }
     // 逐章容错：本章流卡死/出错时，若尚无输出则重试一次，否则接受已生成部分继续——一章挂不拖垮全文。
     let body = "";
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
-        for await (const tok of writeChapterSection(slice, plan.headings[i], spec, resolvedLang, useDialogue ? "dialogue" : "report", hostLabel, guestLabel, prevTail, provider, writeTemp, env)) {
+        for await (const tok of writeChapterSection(slice, sec.heading, spec, resolvedLang, useDialogue ? "dialogue" : "report", hostLabel, guestLabel, prevTail, provider, writeTemp, env)) {
           body += tok;
           yield tok;
           if (body.length > CHAPTER_BODY_HARD_CAP) break; // 确定性兜底：单章超硬上限即停，防失控
@@ -696,7 +738,7 @@ async function* runChapterAligned(
       failedChapters += 1;
       body = CHAPTER_FAILED_MARKER;
       yield `${CHAPTER_FAILED_MARKER}\n`;
-      onStage({ stage: "write", done: i, total: chapters.length, label: `${plan.headings[i]}（失败）`, warning: "chapter_failed" });
+      onStage({ stage: "write", done: i, total: chapters.length, label: `${sec.heading}（失败）`, warning: "chapter_failed" });
     }
     yield "\n\n";
     prevTail = body.slice(-240);
