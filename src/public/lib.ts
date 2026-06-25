@@ -1,0 +1,128 @@
+import { useEffect, useState } from "preact/hooks";
+import type { AppErrorView, ContentSourceAudit, SavedPartial, SectionSummary } from "./types";
+import { partialStorageKey } from "./constants";
+
+// 从流式 markdown 实时解析章节标题（## 开头，跳过一级 # 总标题）——用于目录/5W1H「生成一部分展示一部分」。
+// 章节标题在管线里是整块 yield（一个 delta），不会出现半截标题；故可放心边写边解析。
+export function parseLiveSections(markdown: string): SectionSummary[] {
+  const out: SectionSummary[] = [];
+  for (const line of markdown.split("\n")) {
+    const m = /^##\s+(.+?)\s*$/.exec(line);
+    if (m) out.push({ id: `live-${out.length}`, idx: out.length, title: m[1].replace(/\*\*/g, "").trim(), level: 2 });
+  }
+  return out;
+}
+
+export function clampPct(n: number): number {
+  return Math.max(0, Math.min(100, Math.round(Number(n) || 0)));
+}
+
+export function useElapsed(startedAt: number | null, running: boolean): string {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!running || startedAt == null) return;
+    const timer = setInterval(() => setNow(Date.now()), 100);
+    return () => clearInterval(timer);
+  }, [running, startedAt]);
+  if (startedAt == null) return "0.0";
+  return ((now - startedAt) / 1000).toFixed(1);
+}
+
+export function parseSourceAudit(value: unknown): ContentSourceAudit | null {
+  if (!value || typeof value !== "object" || !("kind" in value)) return null;
+  const source = value as ContentSourceAudit;
+  return source.kind === "transcript" || source.kind === "video_understanding" ? source : null;
+}
+
+export function formatMethod(method: ContentSourceAudit["method"]): string {
+  const labels: Record<ContentSourceAudit["method"], string> = {
+    timedtext_list: "Timedtext List",
+    watch_caption_tracks: "Watch Caption Tracks",
+    innertube_player: "Innertube Player",
+    browser_caption_tracks: "Browser Caption Tracks",
+    browser_network_timedtext: "Browser Timedtext",
+    known_fixture: "Fixture",
+    external_service: "外置抓取服务",
+    cache: "KV Cache",
+    youtube_url_video_understanding: "YouTube URL 理解"
+  };
+  return labels[method];
+}
+
+export function formatTransport(transport: ContentSourceAudit["transport"]): string {
+  const labels: Record<ContentSourceAudit["transport"], string> = {
+    direct_fetch: "Direct Fetch",
+    webshare_proxy: "Webshare ISP Proxy",
+    cloudflare_browser_run: "Cloudflare Browser Run",
+    local_fixture: "Local Fixture",
+    external_service: "外置抓取服务",
+    kv_cache: "KV Cache",
+    gemini_api: "Gemini API"
+  };
+  return labels[transport];
+}
+
+// 与后端 estimateTokens 阈值对应：直观显示这段字幕会走哪一档（方便排查）。
+export function routeTierLabel(tokens: number): string {
+  if (tokens <= 1200) return "单次生成";
+  if (tokens <= 12000) return "整篇 Plan→写作";
+  return "Map 分片精读";
+}
+
+export function toAppErrorView(reason: unknown, fallbackCode: string, fallbackMessage: string): AppErrorView {
+  if (
+    typeof reason === "object" &&
+    reason !== null &&
+    "code" in reason &&
+    "message" in reason &&
+    typeof (reason as AppErrorView).code === "string" &&
+    typeof (reason as AppErrorView).message === "string"
+  ) {
+    return reason as AppErrorView;
+  }
+
+  return { code: fallbackCode, message: reason instanceof Error ? reason.message : fallbackMessage };
+}
+
+export function loadSavedPartial(): SavedPartial | null {
+  const raw = localStorage.getItem(partialStorageKey);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as SavedPartial;
+    return parsed.jobId && parsed.partialMarkdown ? parsed : null;
+  } catch {
+    localStorage.removeItem(partialStorageKey);
+    return null;
+  }
+}
+
+export function savePartial(partial: SavedPartial) {
+  localStorage.setItem(partialStorageKey, JSON.stringify(partial));
+}
+
+export function formatPayload(payload: unknown): string {
+  const text = JSON.stringify(payload);
+  if (!text) return "{}";
+  return text.length > 160 ? `${text.slice(0, 160)}...` : text;
+}
+
+export function formatTime(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "--:--";
+  return date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+}
+
+// Cloudflare Turnstile：sitekey 存在才渲染 widget；无人机验证时整段不显示。
+let turnstileScriptPromise: Promise<void> | null = null;
+export function loadTurnstileScript(): Promise<void> {
+  if (turnstileScriptPromise) return turnstileScriptPromise;
+  turnstileScriptPromise = new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+    script.async = true;
+    script.onload = () => resolve();
+    script.onerror = () => reject(new Error("turnstile script failed"));
+    document.head.appendChild(script);
+  });
+  return turnstileScriptPromise;
+}
