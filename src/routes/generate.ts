@@ -9,7 +9,7 @@ import {
   supportsVideoUnderstanding
 } from "../services/llm";
 import { assertDailyBudget, willCallRealApi } from "../services/llm/budget";
-import { estimateTokens, judgeArticle, runArticlePipeline, shouldUsePipeline } from "../services/llm/pipeline";
+import { CHAPTER_FAILED_MARKER, estimateTokens, judgeArticle, runArticlePipeline, shouldUsePipeline } from "../services/llm/pipeline";
 import { assertTurnstile } from "../services/turnstile";
 import { assertRateLimit } from "../services/rate-limit";
 import { normalizeRequirements } from "../services/requirement-normalizer";
@@ -300,7 +300,9 @@ generateRoutes.post("/generate", async (c) => {
           }
         }
 
-        await emit("done", { status: "completed", chars, articleTitle });
+        // 降级感知：正文里含失败标记 → 告诉前端「部分章节失败」，可弹提示/引导重试（不再静默）。
+        const failedSections = markdown.split(CHAPTER_FAILED_MARKER).length - 1;
+        await emit("done", { status: "completed", chars, articleTitle, degraded: failedSections > 0, failedSections });
       } catch (error) {
         const appError = toAppError(error);
         if (jobCreated) {

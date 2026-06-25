@@ -280,6 +280,17 @@ function TopBar(props: {
   );
 }
 
+// 从流式 markdown 实时解析章节标题（## 开头，跳过一级 # 总标题）——用于目录/5W1H「生成一部分展示一部分」。
+// 章节标题在管线里是整块 yield（一个 delta），不会出现半截标题；故可放心边写边解析。
+function parseLiveSections(markdown: string): SectionSummary[] {
+  const out: SectionSummary[] = [];
+  for (const line of markdown.split("\n")) {
+    const m = /^##\s+(.+?)\s*$/.exec(line);
+    if (m) out.push({ id: `live-${out.length}`, idx: out.length, title: m[1].replace(/\*\*/g, "").trim(), level: 2 });
+  }
+  return out;
+}
+
 function WorkspacePage({ capabilities, health, notify }: { capabilities: Capabilities | null; health: Health | null; notify: Notify }) {
   const [youtubeUrl, setYoutubeUrl] = useState("https://www.youtube.com/watch?v=xRh2sVcNXQ8");
   const [generationRequest, setGenerationRequest] = useState("写给 AI 产品经理，深度商业杂志风格");
@@ -316,7 +327,11 @@ function WorkspacePage({ capabilities, health, notify }: { capabilities: Capabil
   const [revealTranscript, setRevealTranscript] = useState(false);
   const [showSuggest, setShowSuggest] = useState(false);
 
-  const isGenerating = status === "connecting" || status === "running" || status === "transcript";
+  // 生成中 = 非终态。关键：status 事件会把 status 置为阶段名 "source"，写作期 status 一直停在 "source"
+  // 直到 done。若只白名单 connecting/running，会在「拿到字幕→首个 delta」之间误判为已完成 → 闪现空态、
+  // 写作期不显示打字机光标。改为「不在终态集合即生成中」，覆盖 source 及未来任何阶段名。
+  const TERMINAL_STATUS = new Set(["idle", "completed", "partial", "partial_local"]);
+  const isGenerating = !TERMINAL_STATUS.has(status) && !status.endsWith("_snapshot");
 
   useEffect(() => setSavedPartial(loadSavedPartial()), []);
 
@@ -442,7 +457,12 @@ function WorkspacePage({ capabilities, health, notify }: { capabilities: Capabil
           setPipelineStage(null);
           localStorage.removeItem(partialStorageKey);
           setSavedPartial(null);
-          notify("报告生成完成");
+          const failed = Number(event.payload.failedSections ?? 0);
+          if (event.payload.degraded && failed > 0) {
+            notify(`报告已生成，但有 ${failed} 节因限流/网络失败，可点「重新生成」重试`);
+          } else {
+            notify("报告生成完成");
+          }
         }
         if (event.type === "error") {
           if (pendingFlush) cancelAnimationFrame(pendingFlush);
@@ -586,6 +606,11 @@ function WorkspacePage({ capabilities, health, notify }: { capabilities: Capabil
 
   const showStudioLayout = phase === "reading" || (phase === "generating" && stepIndex >= WRITE_IDX && !errored);
 
+  // 目录/5W1H 流式：完成后用后端解析的 sections（有稳定 id，可点开 5W1H）；生成中后端还没发
+  // sections 事件 → 用从流式正文实时解析的 liveSections，边写边长出来（打字机式增量）。
+  const streamingSections = sections.length === 0;
+  const displaySections = streamingSections ? parseLiveSections(markdown) : sections;
+
   return (
     <section className="view show workspace">
       <aside className="leftRail">
@@ -603,11 +628,17 @@ function WorkspacePage({ capabilities, health, notify }: { capabilities: Capabil
           <span className="rMeta">seq {lastSeq}</span>
         </div>
 
-        {sections.length > 0 && (
+        {displaySections.length > 0 && (
           <div className="card pad tocCard">
-            <div className="tocTitle">报告目录</div>
-            {sections.map((section) => (
-              <button className="tocRow" key={section.id} type="button" onClick={() => toggleFiveW(section.id)}>
+            <div className="tocTitle">报告目录{streamingSections && <span className="tocLive">生成中</span>}</div>
+            {displaySections.map((section) => (
+              <button
+                className="tocRow tocRowIn"
+                key={section.id}
+                type="button"
+                disabled={streamingSections}
+                onClick={() => !streamingSections && toggleFiveW(section.id)}
+              >
                 <span className="num">{String(section.idx + 1).padStart(2, "0")}</span>
                 <strong>{section.title}</strong>
               </button>
@@ -718,7 +749,7 @@ function WorkspacePage({ capabilities, health, notify }: { capabilities: Capabil
                 />
               </div>
               <div className="readSide">
-                <SideFiveW sections={sections} summaries={summaries} fivewOpen={fivewOpen} onToggle={toggleFiveW} />
+                <SideFiveW sections={displaySections} summaries={summaries} fivewOpen={fivewOpen} onToggle={toggleFiveW} live={streamingSections} />
                 <SideAudit source={sourceAudit} />
                 {phase === "reading" && (requirements || profile) && (
                   <SideUnderstanding requirements={requirements} profile={profile} transcriptTokens={transcriptTokens} />
@@ -1235,18 +1266,14 @@ function ProgressStrip({ stepIndex, done, startedAt }: { stepIndex: number; done
   );
 }
 
+function clampPct(n: number): number {
+  return Math.max(0, Math.min(100, Math.round(Number(n) || 0)));
+}
+
 function ScoreStrip({ score, showSuggest, onToggleSuggest, onRegenerate, disabled }: { score: ArticleScore; showSuggest: boolean; onToggleSuggest: () => void; onRegenerate: () => void; disabled: boolean }) {
   const circumference = 2 * Math.PI * 24;
-  const [offset, setOffset] = useState(circumference);
-  const [widths, setWidths] = useState<number[]>(() => score.dimensions.map(() => 0));
-
-  useEffect(() => {
-    const raf = requestAnimationFrame(() => {
-      setOffset(circumference * (1 - score.overall / 100));
-      setWidths(score.dimensions.map((d) => d.score));
-    });
-    return () => cancelAnimationFrame(raf);
-  }, [score]);
+  // 直接由分数算偏移/宽度（不再用 rAF+state，避免流式期父组件频繁重渲导致填充不出现）。
+  const offset = circumference * (1 - clampPct(score.overall) / 100);
 
   return (
     <div className="scoreStrip">
@@ -1275,11 +1302,11 @@ function ScoreStrip({ score, showSuggest, onToggleSuggest, onRegenerate, disable
         <span className="num">{score.overall}</span>
       </div>
       <div className="scoreMeters">
-        {score.dimensions.map((d, i) => (
+        {score.dimensions.map((d) => (
           <div className="meter" key={d.name} title={d.reason}>
             <span className="ml">{d.name}</span>
             <span className="track">
-              <span className="fill" style={{ width: `${widths[i] ?? 0}%` }} />
+              <span className="fill" style={{ width: `${clampPct(d.score)}%` }} />
             </span>
             <span className="mv">{d.score}</span>
           </div>
@@ -1341,7 +1368,11 @@ function Studio({ markdown, status, jobId, working, notify, onNew }: { markdown:
   const scrollRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (working && scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    const el = scrollRef.current;
+    if (!working || !el) return;
+    // 仅当用户已贴近底部时才自动跟随；用户向上滚动查看历史时不强行拽回——否则一吐字就被拉到底，像卡死/无法滚动。
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+    if (nearBottom) el.scrollTop = el.scrollHeight;
   }, [markdown, working]);
 
   function copyId() {
@@ -1387,13 +1418,28 @@ function Studio({ markdown, status, jobId, working, notify, onNew }: { markdown:
               <div dangerouslySetInnerHTML={{ __html: markdownToSafeHtml(markdown) }} />
               {working && <span className="streamCursor" aria-label="生成中" />}
             </>
+          ) : working ? (
+            // 等待首字：动效占位（旋转 + 骨架行流光 + 光标），明确「在生成」而非卡死。
+            <div className="paperGen">
+              <div className="paperGenHead">
+                <span className="loadSpinner" />
+                <span>正在抓取字幕、理解与规划，马上开始逐字写作…</span>
+                <span className="streamCursor" aria-label="生成中" />
+              </div>
+              <div className="genSkeleton">
+                {[92, 98, 76, 88, 70, 94, 62].map((w, i) => (
+                  <span className="skLine" key={i} style={{ width: `${w}%` }} />
+                ))}
+              </div>
+            </div>
           ) : (
+            // 已完成但正文为空（生成失败/被限流）——给明确失败态，而非营销占位。
             <div className="emptyState">
               <div className="bigMark">
                 <span className="bm">L</span>
               </div>
-              <h1>把字幕锻造成可读的深度报告</h1>
-              <p>粘贴 YouTube 链接，选择字幕来源，Lede 会全程透明地抓取、理解并以流式写作成稿。完成后每章 5W1H 会固定在右侧。</p>
+              <h1>本次没有生成出正文</h1>
+              <p>可能是字幕为空或接口限流。请点上方「新建」调整参数，或重试一次。</p>
             </div>
           )}
         </div>
@@ -1402,23 +1448,33 @@ function Studio({ markdown, status, jobId, working, notify, onNew }: { markdown:
   );
 }
 
-function SideFiveW({ sections, summaries, fivewOpen, onToggle }: { sections: SectionSummary[]; summaries: Record<string, FiveWOneH>; fivewOpen: string | null; onToggle: (id: string) => void }) {
+function SideFiveW({ sections, summaries, fivewOpen, onToggle, live = false }: { sections: SectionSummary[]; summaries: Record<string, FiveWOneH>; fivewOpen: string | null; onToggle: (id: string) => void; live?: boolean }) {
   return (
-    <div className="sideCard grow">
+    <div className="sideCard">
       <div className="sideHead">
         <h3>5W1H 概览</h3>
-        <span className="badge">逐章固定</span>
+        <span className="badge">{live ? "生成中" : "逐章固定"}</span>
       </div>
       {sections.length > 0 ? (
-        sections.map((section) => (
-          <div className={fivewOpen === section.id ? "fwItem open" : "fwItem"} key={section.id}>
-            <button className="fwBtn" type="button" onClick={() => onToggle(section.id)}>
-              <span>{section.title}</span>
-              <Icon name={fivewOpen === section.id ? "chevron" : "chevronR"} />
-            </button>
-            {fivewOpen === section.id && summaries[section.id] && <SummaryGrid summary={summaries[section.id]} />}
-          </div>
-        ))
+        sections.map((section) =>
+          live ? (
+            // 生成中：随章节流式长出，仅展示标题（5W1H 待完成后可点开），带淡入动效。
+            <div className="fwItem fwItemIn live" key={section.id}>
+              <div className="fwBtn fwBtnLive">
+                <span>{section.title}</span>
+                <span className="fwDots"><i /><i /><i /></span>
+              </div>
+            </div>
+          ) : (
+            <div className={fivewOpen === section.id ? "fwItem fwItemIn open" : "fwItem fwItemIn"} key={section.id}>
+              <button className="fwBtn" type="button" onClick={() => onToggle(section.id)}>
+                <span>{section.title}</span>
+                <Icon name={fivewOpen === section.id ? "chevron" : "chevronR"} />
+              </button>
+              {fivewOpen === section.id && summaries[section.id] && <SummaryGrid summary={summaries[section.id]} />}
+            </div>
+          )
+        )
       ) : (
         <p style={{ fontSize: "12px", color: "var(--faint)", lineHeight: 1.6 }}>章节拆解完成后，每一章的 5W1H 会固定显示在这里。</p>
       )}

@@ -18,7 +18,11 @@ export type StageEvent = {
   done?: number;
   total?: number;
   label?: string;
+  warning?: string; // 非致命降级提示（如某章因限流失败），前端可弹提示
 };
+
+// 章节生成失败时写入正文的可见降级标记（而非静默吐空）。前端据此识别「降级」并提示重试。
+export const CHAPTER_FAILED_MARKER = "> ⚠️ 本节因网络或接口限流未能生成，可点「重新生成」重试本篇。";
 
 export type PipelineInput = {
   transcript: TranscriptResult;
@@ -568,15 +572,17 @@ const WRITE_SAFETY = [
 const SYSTEM_WRITE_DIALOGUE = [
   "你把一段访谈字幕整理成【问答对话体】正文，输出语言遵循【输出语言】指示。",
   "格式：提问方每轮用 `**<hostLabel>：**` 开头（问题精简到一句话），回答方每轮用 `**<guestLabel>：**` 开头，每轮之间空行。",
-  "**默认要求：提炼，不要复述。** 每个回答只保留核心论点 + 关键事实/数字/专名；**大幅删掉重复、口语赘述、跑题展开、冗长举例与铺陈背景**，用最精炼的话表达。宁可短而精，不要长而全——你是编辑做蒸馏，不是逐句清洗字幕。",
-  "篇幅默认每答聚焦 1–3 个要点、约 200–400 字；**但以 Spec 的篇幅与用户风格要求为准**——Spec 篇幅=详尽 或用户要求展开/详细则相应加长，要求极简则更短（用户明确要求 > 此默认）。忠实字幕不臆造、保留专名与关键数字；并列要点才用有序列表。",
+  "**默认要求：提炼，不要复述。** 每个回答只保留核心论点 + 关键事实/数字/专名，删掉重复、口语赘述、跑题展开、冗长举例与铺陈背景——你是编辑做蒸馏，不是逐句清洗字幕。",
+  "但**提炼 ≠ 电报式压缩**：要用**完整、自然、连贯的句子**表达，读起来像一篇打磨过的访谈稿，不是要点笔记或断点短语。**专有名词一律用全称、不要口语缩略**（如「人体冷冻技术」不要缩成「被冻」、产品/公司/人名照写）；关键数字与立场逐字保留。删的是冗余，不是把话说短、说碎。",
+  "篇幅默认每答约 150–350 字、聚焦 1–3 个要点；**以 Spec 篇幅与用户要求为准**——Spec=详尽 或用户要求展开则加长，要求极简才更短（用户明确要求 > 此默认）。并列要点才用有序列表。",
   "只基于本段 <chunk>；**不要以任何形式复述本节标题（包括 ## 或加粗）**；直接从第一轮问答开始，不要前言、不要复述规则。",
   WRITE_SAFETY
 ].join("\n");
 
 const SYSTEM_WRITE_CHAPTER_REPORT = [
   "你把一段视频字幕整理成报告体正文（连续段落，非对话），输出语言遵循【输出语言】指示。",
-  "**默认提炼，不要复述**：只保留核心论点 + 关键事实/数字/专名，大幅删掉重复/口语赘述/跑题展开/冗长铺陈；本节默认约 250–450 字、宁可短而精，**但以 Spec 篇幅与用户要求为准**（要求详尽则加长，用户明确要求 > 默认）。",
+  "**默认提炼，不要复述**：只保留核心论点 + 关键事实/数字/专名，删掉重复/口语赘述/跑题展开/冗长铺陈。",
+  "但**提炼 ≠ 电报式压缩**：用完整、自然、连贯的句子成段，读起来像打磨过的报道，不是要点笔记；**专有名词用全称、不要口语缩略**（如「人体冷冻技术」不要缩成「被冻」），数字与立场逐字保留。本节默认约 250–450 字，**以 Spec 篇幅与用户要求为准**（要求详尽则加长，用户明确要求 > 默认）。",
   "忠实字幕、不臆造、提炼通顺；枚举点可用有序列表。只基于本段 <chunk>；**不要以任何形式复述本节标题（包括 ## 或加粗）**、不要前言。",
   WRITE_SAFETY
 ].join("\n");
@@ -664,6 +670,7 @@ async function* runChapterAligned(
 
   yield `# ${plan.title}\n\n`;
   let prevTail = "";
+  let failedChapters = 0;
   for (let i = 0; i < chapters.length; i += 1) {
     const slice = sliceByChapter(transcript.segments, chapters[i]);
     onStage({ stage: "write", done: i, total: chapters.length, label: plan.headings[i] });
@@ -684,10 +691,22 @@ async function* runChapterAligned(
         // 完全为空 → 重试一次
       }
     }
+    // 两次都失败/完全为空 → 写入可见降级标记，而非静默吐空章节（让用户看见「这节挂了」而非空白卡死）。
+    if (!body.trim()) {
+      failedChapters += 1;
+      body = CHAPTER_FAILED_MARKER;
+      yield `${CHAPTER_FAILED_MARKER}\n`;
+      onStage({ stage: "write", done: i, total: chapters.length, label: `${plan.headings[i]}（失败）`, warning: "chapter_failed" });
+    }
     yield "\n\n";
     prevTail = body.slice(-240);
   }
-  onStage({ stage: "write", done: chapters.length, total: chapters.length });
+  onStage({
+    stage: "write",
+    done: chapters.length,
+    total: chapters.length,
+    warning: failedChapters > 0 ? `${failedChapters} 节因限流/网络失败` : undefined
+  });
 }
 
 export async function* runArticlePipeline(

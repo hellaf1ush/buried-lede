@@ -92,7 +92,7 @@ button{color:inherit}
 .main.compose{align-items:center}
 .main.reading,.main.streaming{overflow:hidden;padding:18px 24px;gap:0}
 .readBody{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) 348px;gap:16px}
-.readMain{min-width:0;display:flex;flex-direction:column}
+.readMain{min-width:0;min-height:0;display:flex;flex-direction:column}
 .readSide{display:flex;flex-direction:column;gap:13px;overflow-y:auto;padding-right:3px}
 
 .card{background:var(--glass);border:1px solid var(--stroke);border-radius:var(--radius);backdrop-filter:blur(16px);box-shadow:var(--shadow);position:relative}
@@ -235,7 +235,8 @@ select.sel option{color:var(--text);background:var(--graphite)}
 .meter{display:flex;align-items:center;gap:10px}
 .meter .ml{font-size:11.5px;color:var(--muted);width:74px;flex:0 0 auto}
 .meter .track{flex:1;height:5px;border-radius:99px;background:rgba(255,255,255,.07);overflow:hidden}
-.meter .fill{height:100%;border-radius:99px;background:var(--grad-emerald);width:0;transition:width 1s var(--ease)}
+.meter .fill{height:100%;border-radius:99px;background:var(--grad-emerald);transform-origin:left;animation:fillGrow .9s var(--ease)}
+@keyframes fillGrow{from{transform:scaleX(0)}to{transform:scaleX(1)}}
 .meter .mv{font-family:var(--font-mono);font-size:11.5px;color:var(--emerald);width:22px;text-align:right}
 .scoreActions{display:flex;align-items:center;gap:8px;flex:0 0 auto}
 .suggestBtn{display:flex;align-items:center;gap:6px;padding:8px 13px;border-radius:10px;border:1px solid var(--stroke);background:var(--glass);color:var(--text);font-size:12px;font-weight:600;cursor:pointer}
@@ -405,3 +406,37 @@ select.sel option{color:var(--text);background:var(--graphite)}
 }
 @media(max-width:1180px){.readBody{grid-template-columns:1fr}.readSide{display:none}}
 @media(max-width:980px){.leftRail{display:none}.optionGrid{grid-template-columns:1fr}}
+.loadSpinner{width:18px;height:18px;border-radius:50%;border:2px solid var(--stroke);border-top-color:var(--emerald);animation:spin .8s linear infinite;flex:0 0 auto}
+
+/* —— F2 生成中动效占位：旋转 + 骨架行流光，明确「在生成」非卡死 —— */
+.paperGen{padding:14px 0 36px;animation:fadeUp .4s var(--ease)}
+.paperGenHead{display:flex;align-items:center;gap:12px;color:var(--muted);font-size:15px;font-family:var(--font-ui);margin-bottom:24px}
+.genSkeleton{display:flex;flex-direction:column;gap:15px}
+.skLine{height:15px;border-radius:7px;background:linear-gradient(90deg,var(--glass) 0%,var(--glass-2) 20%,rgba(61,220,151,.10) 40%,var(--glass-2) 60%,var(--glass) 100%);background-size:220% 100%;animation:shimmer 1.5s linear infinite}
+.skLine:nth-child(2){animation-delay:.12s}
+.skLine:nth-child(3){animation-delay:.24s}
+.skLine:nth-child(4){animation-delay:.36s}
+.skLine:nth-child(5){animation-delay:.48s}
+.skLine:nth-child(6){animation-delay:.6s}
+.skLine:nth-child(7){animation-delay:.72s}
+@keyframes shimmer{from{background-position:120% 0}to{background-position:-120% 0}}
+
+/* —— F3 目录流式：标题「生成中」徽标 + 行淡入；流式时禁点 —— */
+.tocLive{margin-left:8px;font-size:10px;font-weight:500;color:var(--emerald);background:var(--emerald-soft);border-radius:6px;padding:1px 7px;vertical-align:middle;animation:pulse 1.4s infinite}
+.tocRowIn{animation:fadeUp .35s var(--ease)}
+.tocRow:disabled{cursor:default;opacity:.85}
+.tocRow:disabled:hover{background:none;color:var(--muted)}
+
+/* —— F4 5W1H 流式：行淡入 + 三点呼吸（表示该章 5W1H 待完成） —— */
+.fwItemIn{animation:fadeUp .35s var(--ease)}
+.fwBtnLive{width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 2px;color:var(--muted);font-size:13px;font-weight:600;font-family:var(--font-read);text-align:left}
+.fwDots{display:inline-flex;gap:3px;flex:0 0 auto}
+.fwDots i{width:4px;height:4px;border-radius:50%;background:var(--emerald);opacity:.4;animation:fwdot 1.2s infinite}
+.fwDots i:nth-child(2){animation-delay:.2s}
+.fwDots i:nth-child(3){animation-delay:.4s}
+@keyframes fwdot{0%,100%{opacity:.25}50%{opacity:1}}
+
+/* —— F5 进度节点流动光效：当前节点标签流光 + 发光圆点 —— */
+.stripStep.active{background:linear-gradient(90deg,var(--text) 25%,var(--emerald) 50%,var(--text) 75%);background-size:200% 100%;-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;animation:flowText 2s linear infinite}
+.stripStep.active .sd{background:var(--emerald);box-shadow:0 0 0 3px var(--emerald-soft),0 0 10px var(--emerald);animation:pulse 1.2s infinite;-webkit-text-fill-color:initial}
+@keyframes flowText{from{background-position:120% 0}to{background-position:-120% 0}}
