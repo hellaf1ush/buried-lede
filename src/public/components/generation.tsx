@@ -13,7 +13,7 @@ export function SummaryBar(props: {
   pipelineMode: "quick" | "deep";
   onClick: () => void;
 }) {
-  const sourceLabel = { auto: "自动", service: "香港服务", fixture: "示例字幕" }[props.captionMode];
+  const sourceLabel = { auto: "自动", service: "自研服务", fixture: "示例字幕" }[props.captionMode];
   const toneLabel = { rigorous: "严谨", balanced: "均衡", lively: "活跃" }[props.tone];
   const shortUrl = props.youtubeUrl.replace(/^https?:\/\/(www\.)?/, "");
   return (
@@ -45,10 +45,12 @@ export function Theater(props: {
   stepIndex: number;
   errored: boolean;
   erroredStep: number;
+  captionMode: CaptionMode;
   sourceAudit: ContentSourceAudit | null;
   transcriptPreview: string | null;
   transcriptTokens: number | null;
   pipelineStage: PipelineStage | null;
+  stageSummaries: Record<string, string>;
   error: AppErrorView | null;
   revealTranscript: boolean;
   onToggleReveal: () => void;
@@ -81,10 +83,12 @@ export function TimelineStep(props: {
   stepIndex: number;
   errored: boolean;
   erroredStep: number;
+  captionMode: CaptionMode;
   sourceAudit: ContentSourceAudit | null;
   transcriptPreview: string | null;
   transcriptTokens: number | null;
   pipelineStage: PipelineStage | null;
+  stageSummaries: Record<string, string>;
   error: AppErrorView | null;
   revealTranscript: boolean;
   onToggleReveal: () => void;
@@ -99,6 +103,7 @@ export function TimelineStep(props: {
   const isErr = props.errored && i === props.erroredStep;
   const state = isErr ? "error" : props.stepIndex > i ? "done" : props.stepIndex === i ? "active" : "pending";
   const audit = props.sourceAudit?.kind === "transcript" ? props.sourceAudit : null;
+  const isFixture = props.captionMode === "fixture"; // 示例字幕已内置 → 不走 YouTube 抓取
 
   let detail: ComponentChildren = null;
   if (step.key === "auth" && state !== "pending") {
@@ -107,7 +112,9 @@ export function TimelineStep(props: {
   if (step.key === "connect") {
     const list: ProviderAttempt[] =
       audit?.attempts ?? (props.sourceAudit?.kind === "video_understanding" ? props.sourceAudit.fallbackFrom.attempts ?? [] : []);
-    detail = (
+    detail = isFixture ? (
+      <div className="attemptRow"><span className="attemptPill skip">已内置字幕 · 跳过抓取链路</span></div>
+    ) : (
       <div className="attemptRow">
         {list.length > 0 ? (
           list.map((a, idx) => <span key={idx} className={`attemptPill ${a.status === "success" ? "ok" : a.status === "failed" ? "fail" : "skip"}`}>{a.id} · {a.status}</span>)
@@ -122,6 +129,7 @@ export function TimelineStep(props: {
       detail = (
         <>
           <div className="auditChips">
+            {isFixture && <span className="auditChip skipChip">⤼ 跳过 YouTube 抓取 · 直接用内置字幕</span>}
             <span className="auditChip">方法 <b>{formatMethod(audit.method)}</b></span>
             <span className="auditChip">传输 <b>{formatTransport(audit.transport)}</b></span>
             <span className="auditChip">语言 <b>{audit.language}</b></span>
@@ -140,8 +148,10 @@ export function TimelineStep(props: {
       );
     }
   }
-  if (step.key === "map" && state !== "pending" && props.pipelineStage?.stage === "map" && props.pipelineStage.total) {
-    detail = <div className="tlDetail">并行提炼 {props.pipelineStage.done ?? 0} / {props.pipelineStage.total} 分片要点</div>;
+  // 流程节点摘要：理解要求 / 切分字幕 / 提炼要点 / 规划结构——展示后端推来的一句话「在干什么、产出什么」，
+  // 让用户看懂每一步而不是干等转圈（结合 LLM 蒸馏/规划的真实产出）。
+  if (["distill", "chunk", "map", "plan"].includes(step.key) && state !== "pending" && props.stageSummaries[step.key]) {
+    detail = <div className="tlDetail">{props.stageSummaries[step.key]}</div>;
   }
 
   // 出错步：无论落在哪一步，都覆盖渲染错误卡——降级按钮仅对抓取类错误显示，「返回表单」始终可用。
@@ -153,7 +163,7 @@ export function TimelineStep(props: {
         <p>{props.error.message}</p>
         <div className="acts">
           <button type="button" onClick={props.onEditForm}>返回表单重新填写</button>
-          {downgradeable && props.serviceAvailable && <button type="button" onClick={props.onRetryService}>改用香港服务</button>}
+          {downgradeable && props.serviceAvailable && <button type="button" onClick={props.onRetryService}>改用自研服务</button>}
           {downgradeable && <button type="button" onClick={props.onRetryFixture}>退回示例字幕</button>}
           {props.savedPartial && <button type="button" onClick={() => props.onRestore(props.savedPartial!)}>恢复 partial</button>}
         </div>
@@ -201,7 +211,7 @@ export function ProgressStrip({ stepIndex, done, startedAt }: { stepIndex: numbe
   );
 }
 
-export function ScoreStrip({ score, showSuggest, onToggleSuggest, onRegenerate, disabled }: { score: ArticleScore; showSuggest: boolean; onToggleSuggest: () => void; onRegenerate: () => void; disabled: boolean }) {
+export function ScoreStrip({ score, showSuggest, onToggleSuggest, onRegenerate, onResume, resumable, disabled }: { score: ArticleScore; showSuggest: boolean; onToggleSuggest: () => void; onRegenerate: () => void; onResume?: () => void; resumable?: boolean; disabled: boolean }) {
   const circumference = 2 * Math.PI * 24;
   // 直接由分数算偏移/宽度（不再用 rAF+state，避免流式期父组件频繁重渲导致填充不出现）。
   const offset = circumference * (1 - clampPct(score.overall) / 100);
@@ -232,21 +242,34 @@ export function ScoreStrip({ score, showSuggest, onToggleSuggest, onRegenerate, 
         </svg>
         <span className="num">{score.overall}</span>
       </div>
-      <div className="scoreMeters">
-        {score.dimensions.map((d) => (
-          <div className="meter" key={d.name} title={d.reason}>
-            <span className="ml">{d.name}</span>
-            <span className="track">
-              <span className="fill" style={{ width: `${clampPct(d.score)}%` }} />
-            </span>
-            <span className="mv">{d.score}</span>
-          </div>
-        ))}
+      <div className="scoreBody">
+        <div className="scoreHead">
+          <span className="scoreTitle">质量自检</span>
+          <span className="scoreModel" title="自检模型（自评自写，仅作软信号；客观证据见 eval 评测台）">
+            自检模型：{score.model ?? "—"} · 自评
+          </span>
+        </div>
+        <div className="scoreMeters">
+          {score.dimensions.map((d) => (
+            <div className="meter" key={d.name} title={d.reason}>
+              <span className="ml">{d.name}</span>
+              <span className="track">
+                <span className="fill" style={{ width: `${clampPct(d.score)}%` }} />
+              </span>
+              <span className="mv">{d.score}</span>
+            </div>
+          ))}
+        </div>
       </div>
       <div className="scoreActions">
         {score.suggestions.length > 0 && (
           <button className="suggestBtn" type="button" onClick={onToggleSuggest}>
             <Icon name="bulb" /> 建议 {score.suggestions.length}
+          </button>
+        )}
+        {resumable && onResume && (
+          <button className="miniBtn miniBtnAccent" type="button" disabled={disabled} onClick={onResume} title="只补失败的章节，复用已生成内容，不从头重跑">
+            <Icon name="restore" /> 续写失败章节
           </button>
         )}
         <button className="miniBtn" type="button" disabled={disabled} onClick={onRegenerate}>
@@ -287,7 +310,7 @@ export function ErrorStrip(props: {
       <p>{props.error.message}</p>
       <div className="acts">
         <button type="button" onClick={props.onEditForm}>返回表单重新填写</button>
-        {downgradeable && props.serviceAvailable && <button type="button" onClick={props.onRetryService}>改用香港服务</button>}
+        {downgradeable && props.serviceAvailable && <button type="button" onClick={props.onRetryService}>改用自研服务</button>}
         {downgradeable && <button type="button" onClick={props.onRetryFixture}>退回示例字幕</button>}
         {props.savedPartial && <button type="button" onClick={() => props.onRestore(props.savedPartial!)}>恢复 partial</button>}
       </div>

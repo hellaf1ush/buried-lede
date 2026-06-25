@@ -1,13 +1,24 @@
 # YouTube Transcript Fetch Service
 
-独立的 YouTube 字幕抓取服务，**部署在境外机器**（阿里云香港）。对外暴露带鉴权的 HTTPS 接口；内部用 **yt-dlp + deno 经干净 ISP 代理**抓取字幕，解析为结构化 JSON。供 Cloudflare Worker 等调用方使用。
+独立的 YouTube 字幕抓取服务，**作为自研后端服务**部署在一台常规服务器（任意能正常出网、可挂代理、可装二进制的云主机 / VM / 容器）。对外暴露带鉴权的 HTTPS 接口；内部用 **yt-dlp + deno 经干净 ISP 代理**抓取字幕，解析为结构化 JSON。供 Cloudflare Worker 等调用方消费。
 
-## 为什么是这套架构（2026 实测结论）
+## 为什么把抓取拆成独立服务（2026 实测结论）
 
-- Cloudflare Worker 的 workerd 运行时**无法稳定经认证代理出网**（`startTls` / Browser Rendering 在生产都挂）。
-- 中国大陆机器被 GFW 封死 YouTube（明文 `CONNECT youtube` 被 RST）。
-- YouTube 2026 对字幕强制 **PO token + bot 校验**：手写 timedtext 返回空、`youtubei.js` 的 `get_transcript` 端点跨版本 400。
-- **唯一稳定跑通的组合**：`yt-dlp`(自带 python 的 standalone) + `deno`(JS 运行时，解 nsig/PO token) + **经干净 ISP 代理 `<ISP_PROXY_IP·见.secrets未入库>`**。境外数据中心 IP（含香港本机）直连会触发 “Sign in to confirm you're not a bot”，**走干净 ISP 代理才过**。
+把字幕抽取从 Worker 里**下沉到一台常规服务器进程**，根因是 **Cloudflare Worker 的边缘运行时（workerd）有几条硬限制——而这些限制在常规的大型分布式后端（Node/Go 跑在 VM/容器/k8s）里根本不会遇到**：
+
+- **`fetch` 不支持配置代理**：Worker 只能裸 `fetch`，无法指定出站代理；而稳定抓 YouTube 必须挂干净代理。
+- **`startTls()` / Browser Rendering 在生产不稳**：想用 TCP socket 手写「CONNECT 代理 + TLS」绕过上一条，workerd 的 `startTls` 在生产不可靠，Browser Rendering 同样挂——也就是说在 Worker 里**无法稳定经认证代理出网**。常规后端有完整的 socket / TLS / 进程控制，这一层根本不构成问题。
+- **无长跑进程 / 无法装二进制**：yt-dlp（standalone 二进制）+ deno（解 nsig / PO token）需要一个能装可执行文件、能拉起子进程的环境，Worker 没有。
+
+YouTube 自身在 2026 的抓取门槛（与运行时无关，常规后端同样要处理）：
+
+- 在出站被阻断的受限网络里直连 / 明文代理会被 RST，必须在能正常出网的环境抓取。
+- 字幕强制 **PO token + bot 校验**：手写 timedtext 返回空、`youtubei.js` 的 `get_transcript` 端点跨版本 400。
+- 数据中心 IP 直连会触发 “Sign in to confirm you're not a bot”，**走干净 ISP / 住宅代理才过**。
+
+**唯一稳定跑通的组合**：`yt-dlp`(自带 python 的 standalone) + `deno`(解 nsig / PO token) + **干净 ISP / 住宅代理**，跑在一台能正常出网、可挂代理、可装二进制的常规服务器上，对外只暴露一个带鉴权的 HTTPS 接口给 Worker 调用。
+
+> 一句话：这不是「架构能力不足」，而是「**边缘 Worker 运行时**做不了重抓取」。在大型分布式后端里，这段逻辑会直接内嵌进某个采集服务、不必拆出来；这里拆出来，恰恰是为了让题目要求的「部署在 Cloudflare Worker」的主体保持轻量，把 Worker 运行时的短板隔离在外。
 
 ## 接口
 
@@ -39,13 +50,13 @@
 
 ## 配置
 
-见 [.env.example](.env.example)。真实值放仓库根 `.secrets/service.env`（非 git），部署时上传到服务器 `/etc/youtube-transcript-service.env`。关键项：`AUTH_TOKEN`、`PROXY_URL`(干净 ISP 代理)、`YTDLP_BIN`、`DENO_BIN`、`DEFAULT_LANG`。
+见 [.env.example](.env.example)。真实值放仓库根 `.secrets/service.env`（非 git），部署时上传到服务器 `/etc/youtube-transcript-service.env`。关键项：`AUTH_TOKEN`、`PROXY_URL`(干净 ISP / 住宅代理)、`YTDLP_BIN`、`DENO_BIN`、`DEFAULT_LANG`。
 
 ## 部署
 
 1. `.secrets/deploy.env` 填 `DEPLOY_HOST/USER/PASSWORD/DOMAIN/CERTBOT_EMAIL`。
 2. `.secrets/service.env` 配好 `AUTH_TOKEN`、`PROXY_URL`。
-3. 域名 A 记录指向服务器；阿里云**安全组放行入方向 TCP 80 与 443**。
+3. 域名 A 记录指向服务器；在云厂商**安全组 / 防火墙放行入方向 TCP 80 与 443**。
 4. 运行：`bash transcript-service/deploy.sh`
 
 `deploy.sh` 自动：装 Node/yt-dlp/deno → 部署 systemd 服务（监听 127.0.0.1:8787）→ 配 nginx 反代 → acme.sh 申请 Let's Encrypt 证书并开 HTTPS → 放行防火墙 → 健康检查。证书由 acme.sh 自动续期。
@@ -54,5 +65,5 @@
 
 ```bash
 curl -H "Authorization: Bearer <AUTH_TOKEN>" \
-  "https://yt-caption.cyberconsole.top/transcript?v=https://www.youtube.com/watch?v=xRh2sVcNXQ8"
+  "https://<your-service-domain>/transcript?v=https://www.youtube.com/watch?v=xRh2sVcNXQ8"
 ```

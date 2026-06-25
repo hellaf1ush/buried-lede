@@ -3,7 +3,7 @@ import type { Env } from "../env";
 import { createContextStore } from "../services/context-store";
 import { generateFiveWOneH, isToneLevel, resolveProviderName } from "../services/llm";
 import { assertRateLimit } from "../services/rate-limit";
-import { FiveWOneHSchema } from "../schemas/five-w-one-h";
+import { FiveWOneHSchema, type FiveWOneH } from "../schemas/five-w-one-h";
 import { AppError, toAppError } from "../utils/errors";
 
 const forbiddenBodyKeys = ["article", "articleMarkdown", "fullArticle", "markdown", "transcript", "content", "sectionMarkdown"];
@@ -36,9 +36,18 @@ summarizeRoutes.post("/sections/:sectionId/5w1h", async (c) => {
     const provider = resolveProviderName(typeof body.provider === "string" ? body.provider : undefined, c.env);
     const tone = isToneLevel(body.tone) ? body.tone : "balanced";
 
-    const summary = FiveWOneHSchema.parse(await generateFiveWOneH(provider, context, tone, c.env));
-    await store.saveSummary(jobId, sectionId, summary);
-    return c.json(summary);
+    // 5W1H 是题目硬要求、且用户会逐章点开 → 力求每章必出：限流/瞬时错误重试一次
+    //（generateFiveWOneH 内部已含多模型池 + 跨 provider 互备，这里再加一层 gen+parse 重试）。
+    let summary: FiveWOneH | null = null;
+    for (let attempt = 0; attempt < 2 && !summary; attempt += 1) {
+      try {
+        summary = FiveWOneHSchema.parse(await generateFiveWOneH(provider, context, tone, c.env));
+      } catch (err) {
+        if (attempt === 1) throw err;
+      }
+    }
+    await store.saveSummary(jobId, sectionId, summary!);
+    return c.json(summary!);
   } catch (error) {
     const appError = toAppError(error);
     const status = appError.status === 404 ? 404 : appError.status === 429 ? 429 : 400;

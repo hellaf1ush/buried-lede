@@ -1,13 +1,14 @@
-// eval 评测台编排：基线对照(oneshot/quick/deep) × 视频 → 生成 → 打分 → 判别力测试 → 报告。
+// eval 评测台编排：基线对照(oneshot/quick/deep) × 视频 → 生成 → 交叉评审 → 判别力测试 → 报告。
 // 用法：node eval/run.mjs
-//   EVAL_VIDEOS="url1,url2"  EVAL_METHODS="oneshot,quick"  EVAL_CLAIMS=8  可覆盖默认。
+//   EVAL_VIDEOS="url1,url2"  EVAL_METHODS="oneshot,quick"  EVAL_PROVIDER="gemini"  可覆盖默认。
 //
-// 设计：全程 DeepSeek（按用户要求不使用 Gemini）。生成/接地忠实度/评审均 DeepSeek；
-//       评审同模型→仅软信号；硬证据靠确定性指标(零 LLM)+接地忠实度(claim↔字幕,可审计)+判别力测试。
+// 设计：生成用 EVAL_PROVIDER（默认 deepseek）；审计模型由 pickAuditProvider **自动选「与生成器不同」的可用 provider**
+//       （交叉评审，破 self-preference），报告明确标注是谁审计。硬证据=确定性指标(零 LLM)+接地忠实度(claim↔字幕)+判别力测试。
 import { writeFileSync } from "node:fs";
 import {
   loadEnv,
-  deepseekJson,
+  AUDIT_PROVIDERS,
+  pickAuditProvider,
   deterministicMetrics,
   groundedFaithfulness,
   judge,
@@ -21,6 +22,12 @@ const BASE = process.env.EVAL_BASE || "https://youtube-transcript-article-worker
 const TOKEN = env.ADMIN_TOKEN;
 const VIDEOS = (process.env.EVAL_VIDEOS || "https://www.youtube.com/watch?v=xRh2sVcNXQ8").split(",").map((s) => s.trim()).filter(Boolean);
 const METHODS = (process.env.EVAL_METHODS || "oneshot,quick,deep").split(",").map((s) => s.trim()).filter(Boolean);
+
+// 生成所用 provider（默认 deepseek，可由 EVAL_PROVIDER 覆盖）。
+const GEN_PROVIDER = (process.env.EVAL_PROVIDER || "deepseek").trim();
+const GEN_LABEL = AUDIT_PROVIDERS[GEN_PROVIDER]?.label ?? GEN_PROVIDER;
+// 交叉评审：自动选「与生成器不同且可用」的审计模型；无其他可用则回退同模型（crossModel=false，报告标注）。
+const AUDIT = pickAuditProvider(env, GEN_PROVIDER);
 
 if (!TOKEN) {
   console.error("缺少 ADMIN_TOKEN（.dev.vars）。Worker 需配置同名 secret 才能免 Turnstile。");
@@ -58,7 +65,7 @@ async function generateOnce(youtubeUrl, forceMode) {
   const res = await fetch(`${BASE}/api/generate`, {
     method: "POST",
     headers: { "content-type": "application/json", "x-eval-token": TOKEN },
-    body: JSON.stringify({ youtubeUrl, captionMode: "service", provider: "deepseek", tone: "balanced", forceMode })
+    body: JSON.stringify({ youtubeUrl, captionMode: "service", provider: GEN_PROVIDER, tone: "balanced", forceMode })
   });
   if (!res.ok || !res.body) throw new Error(`generate HTTP ${res.status}`);
   const reader = res.body.getReader();
@@ -97,15 +104,18 @@ async function generateOnce(youtubeUrl, forceMode) {
 
 async function scoreArticle(article, transcript, constraints) {
   const det = deterministicMetrics(article);
-  const faith = await groundedFaithfulness(env, article, transcript, deepseekJson); // 接地、可审计
-  const judgeScore = await judge(env, article, constraints); // DeepSeek 评审（软信号，同模型）
+  // 接地忠实度与交叉评审都用「审计模型」（尽量与生成器不同）；自评偏好由不同模型打破。
+  const faith = await groundedFaithfulness(env, article, transcript, AUDIT.json); // claim↔字幕，可审计
+  const judgeScore = await judge(env, article, constraints, AUDIT.json); // 交叉评审
   return { det, faith, judge: judgeScore };
 }
 
 async function run() {
+  log(`生成模型=${GEN_LABEL} · 审计模型=${AUDIT.label} (${AUDIT.crossModel ? "交叉评审" : "同模型自评"})`);
   const report = [];
   report.push(`# Eval 报告\n`);
-  report.push(`全程 DeepSeek（按要求不用 Gemini）。硬证据=确定性指标(零 LLM)+接地忠实度(claim↔字幕,可审计)+判别力测试；DeepSeek 评审为软信号(同模型,有 self-preference)。\n`);
+  report.push(`**生成模型**：${GEN_LABEL}　**审计模型**：${AUDIT.label}　${AUDIT.crossModel ? "✅ 交叉评审（与生成器不同模型，破自评循环）" : "⚠️ 同模型自评（无其他 provider 可用 → 仅软信号，有 self-preference）"}`);
+  report.push(`\n接地忠实度(claim↔字幕)与交叉评审均由**审计模型**完成；确定性硬指标零 LLM、可复现；判别力测试验证尺子有效（破坏后分数应暴跌）。\n`);
 
   let firstQuickArticle = null;
   let firstTranscript = null;
@@ -139,7 +149,7 @@ async function run() {
     }
 
     if (profile) report.push(`**画像**：${profile.contentType} · ${profile.format} · 说话人 ${profile.guestName || "角色级"} · ${profile.chapterCount} 章\n`);
-    report.push(`| 方法 | 接地忠实度 | DeepSeek评审(忠实/连贯/扣题/可读) | 自评 | 章节 | 收尾多样 | 超长句 | 专名数 |`);
+    report.push(`| 方法 | 接地忠实度 | 交叉评审·${AUDIT.label}(忠实/连贯/扣题/可读) | 线上自评 | 章节 | 收尾多样 | 超长句 | 专名数 |`);
     report.push(`|---|---|---|---|---|---|---|---|`);
     for (const r of rows) {
       if (r.error) {
@@ -163,7 +173,7 @@ async function run() {
     log(`\n=== 判别力测试（corruption）===`);
     report.push(`\n## 判别力测试（证明尺子有效）\n`);
     report.push(`对一篇合格文章做破坏，分数应**暴跌**：\n`);
-    report.push(`| 版本 | 接地忠实度 | DeepSeek评审 |`);
+    report.push(`| 版本 | 接地忠实度 | 交叉评审·${AUDIT.label} |`);
     report.push(`|---|---|---|`);
     const variants = [
       ["原文(合格)", firstQuickArticle],
@@ -172,15 +182,15 @@ async function run() {
       ["截断40%", corruptTruncate(firstQuickArticle)]
     ];
     for (const [name, art] of variants) {
-      const faith = await groundedFaithfulness(env, art, firstTranscript, deepseekJson);
-      const j = await judge(env, art, "");
+      const faith = await groundedFaithfulness(env, art, firstTranscript, AUDIT.json);
+      const j = await judge(env, art, "", AUDIT.json);
       log(`  ${name}: 忠实 ${faith.ratio}% | 评审 ${j.overall}`);
       report.push(`| ${name} | ${faith.ratio}% | ${j.overall} |`);
     }
   }
 
   report.push(
-    `\n> 说明：评审用 DeepSeek（与生成器同模型 → 有 self-preference，仅作软信号）。可辩护性主要靠：① 确定性硬指标（零 LLM、可复现，如专名数）② 接地忠实度（claim↔字幕、可审计、列出无依据 claim）③ 判别力测试（破坏后分数应下跌）。`
+    `\n> 说明：审计模型＝${AUDIT.label}（${AUDIT.crossModel ? `与生成器 ${GEN_LABEL} **不同** → 交叉评审，破 self-preference` : `与生成器同模型 → 仅软信号，有 self-preference（配置另一 provider 的 key 即可启用交叉评审）`}）。可辩护性主要靠：① 确定性硬指标（零 LLM、可复现，如专名数）② 接地忠实度（claim↔字幕、可审计、列出无依据 claim）③ 判别力测试（破坏后分数应下跌）。`
   );
   const out = report.join("\n") + "\n";
   writeFileSync(new URL("./report.md", import.meta.url), out);

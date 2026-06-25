@@ -9,8 +9,13 @@ export function turnstileEnabled(env: Env): boolean {
   return Boolean(env.TURNSTILE_SECRET);
 }
 
-// 公开 sitekey 给前端渲染 widget（未配置则返回 null，前端跳过验证）。
+// 公开 sitekey 给前端渲染 widget。
+// 仅当 Turnstile 真正启用（配置了 secret，后端会强制校验）时才透出；否则返回 null，
+// 前端据此跳过 widget。本地 mock/dev（.dev.vars 不含 TURNSTILE_SECRET）天然 bypass：
+// 不渲染 widget、后端也放行，避免在 localhost 卡在连不上的 Cloudflare challenge。
+// 也顺带挡住「线上配了 sitekey 却忘配 secret」时渲染一个不会被校验的伪验证。
 export function turnstileSiteKey(env: Env): string | null {
+  if (!turnstileEnabled(env)) return null;
   return env.TURNSTILE_SITEKEY || null;
 }
 

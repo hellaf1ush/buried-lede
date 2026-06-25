@@ -3,6 +3,14 @@ main = "src/worker.ts"
 compatibility_date = "2025-12-01"
 compatibility_flags = ["nodejs_compat"]
 
+# 可观测性：持久化调用日志/异常/资源用量，控制台可直接查「为什么挂」（CPU/内存/exception/disconnect）。
+# 长任务撞 128MB 内存上限属 exceededResources，靠 resume 拆分跨多次 invocation 兜底。
+[observability]
+enabled = true
+head_sampling_rate = 1
+# 注意：本 worker 在 **Free 计划**（cpu_ms 不可配置；单次 invocation 限 50 个外部子请求 + 1000 内部、
+# 128MB 内存）。真正的资源调度靠 capacity.ts 的「wall-time + 外部子请求」双预算分段来规避，见 capacity.ts。
+
 [assets]
 directory = "./dist/client"
 binding = "ASSETS"

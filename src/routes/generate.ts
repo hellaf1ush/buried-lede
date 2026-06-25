@@ -2,14 +2,17 @@ import { Hono } from "hono";
 import type { Env } from "../env";
 import { createContextStore, makeStoredEvent } from "../services/context-store";
 import {
+  generateFiveWOneH,
   isToneLevel,
   resolveProviderName,
   streamArticle,
   streamArticleFromYouTubeUrl,
   supportsVideoUnderstanding
 } from "../services/llm";
+import { FiveWOneHSchema } from "../schemas/five-w-one-h";
 import { assertDailyBudget, willCallRealApi } from "../services/llm/budget";
-import { CHAPTER_FAILED_MARKER, estimateTokens, judgeArticle, runArticlePipeline, shouldUsePipeline } from "../services/llm/pipeline";
+import { CHAPTER_FAILED_MARKER, estimateTokens, judgeArticle, mapPool, runArticlePipeline, shouldUsePipeline } from "../services/llm/pipeline";
+import { probeCapacity } from "../services/capacity";
 import { assertTurnstile } from "../services/turnstile";
 import { assertRateLimit } from "../services/rate-limit";
 import { normalizeRequirements } from "../services/requirement-normalizer";
@@ -21,9 +24,9 @@ import {
   fetchExternalServiceLanguages,
   fetchExternalServiceMetadata
 } from "../services/transcript/strategies/external-service";
-import { fixtureMetadata } from "../services/transcript/strategies/fixture";
+import { fixtureMetadata, fixtureVideoId } from "../services/transcript/strategies/fixture";
 import { profileContent, type ContentProfile } from "../services/llm/profile";
-import { acquireSlot, releaseSlot } from "../services/concurrency";
+import { admitWithQueue, refreshSlot, releaseSlot } from "../services/concurrency";
 import {
   sourceAuditLabel,
   transcriptAuditFromResult,
@@ -33,6 +36,7 @@ import {
 import { createJobId } from "../utils/ids";
 import { createStreamEventWriter } from "../utils/ndjson";
 import { toAppError } from "../utils/errors";
+import { checkAdminToken } from "../utils/auth";
 
 type GenerateRequest = {
   youtubeUrl?: string;
@@ -74,7 +78,7 @@ generateRoutes.post("/generate", async (c) => {
 
   // 人机验证（Turnstile）：配置了密钥才强制，挡脚本/爬虫刷免费额度。
   // 评测台用 X-Eval-Token=ADMIN_TOKEN 免验证（仅内部自动化，不对外）。
-  const evalBypass = Boolean(c.env.ADMIN_TOKEN && c.req.header("X-Eval-Token") === c.env.ADMIN_TOKEN);
+  const evalBypass = checkAdminToken(c.env.ADMIN_TOKEN, c.req.header("X-Eval-Token"));
   if (!evalBypass) {
     try {
       await assertTurnstile(c.env, input.turnstileToken, c.req.header("CF-Connecting-IP"));
@@ -100,27 +104,16 @@ generateRoutes.post("/generate", async (c) => {
     }
   }
 
-  // 全局并发上限（背压 L3）：保护下游 LLM/香港服务不被洪峰打挂。超限直接返回繁忙提示。
-  const slot = willCallRealApi(provider, c.env) ? await acquireSlot(c.env) : { ok: true as const, inFlight: 0, max: 0, slotId: undefined };
-  if (!slot.ok) {
-    return c.json(
-      {
-        error: {
-          code: "busy",
-          message: `当前同时生成已达上限（${slot.max} 个），约有 ${Math.max(1, slot.inFlight - slot.max + 1)} 个请求在你前面，请稍后重试。`
-        },
-        inFlight: slot.inFlight,
-        max: slot.max
-      },
-      503
-    );
-  }
-
+  // 并发准入改到流内做（饱和才排队）：把等待放进 NDJSON 流，实时推「排队中第 N 位 预计 X」，
+  // 用户可感知；只在全局并发打满时排队，普通任务立即放行（见 admitWithQueue）。
   const jobId = createJobId();
-  const youtubeUrl = input.youtubeUrl?.trim() || "https://www.youtube.com/watch?v=xRh2sVcNXQ8";
-  const generationRequest = input.generationRequest?.trim() || "默认深度商业杂志风格";
   const captionMode = isCaptionMode(input.captionMode) ? input.captionMode : "fixture";
+  const DEMO_URL = `https://www.youtube.com/watch?v=${fixtureVideoId}`;
+  // 示例字幕只内置了演示视频：选 fixture 就锁定到该视频，避免「fixture + 任意 URL → no_caption」报错。
+  const youtubeUrl = captionMode === "fixture" ? DEMO_URL : input.youtubeUrl?.trim() || DEMO_URL;
+  const generationRequest = input.generationRequest?.trim() || "默认深度商业杂志风格";
 
+  let slotId: string | undefined; // 提到流外：start 申请、finally 释放、cancel（客户端断开）也能立刻释放
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       const events = createStreamEventWriter(controller, jobId);
@@ -135,16 +128,52 @@ generateRoutes.post("/generate", async (c) => {
       };
 
       try {
+        // 并发准入（饱和才排队）：没满立即过；满了在流里推「排队中第 N 位 · 预计 X」，等到空位再继续。
+        if (willCallRealApi(provider, c.env)) {
+          const admitted = await admitWithQueue(c.env, (info) => events.write("queue", info));
+          if (!admitted.ok) {
+            await emit("error", { code: "busy", message: "当前排队人数过多或等待超时，请稍后再试。" });
+            controller.close();
+            return;
+          }
+          slotId = admitted.slotId;
+        }
+
+        // 立即把 UI 从「鉴权校验」推进到「拉取字幕」：抓字幕（外置服务/解析）可能耗时数秒，
+        // 在此之前不发任何事件会让前端一直停在第 0 步、误以为鉴权很慢。stream-only（不落 D1）。
+        events.write("status", { stage: "fetch" });
+
         const normalizedRequirements = await normalizeRequirements(generationRequest, c.env);
         let articleStream: AsyncGenerator<string>;
         let sourceAudit: ContentSourceAudit;
         let transcriptPreview: string | null = null;
         let profileView: ContentProfile | null = null;
+        // 视频信息（标题/频道/时长/简介）：先从来源审计取底，拿到 metadata 再补全——供历史/控制台右侧展示。
+        let videoInfo: { title: string | null; channel: string | null; durationSeconds: number | null; description: string } = {
+          title: null,
+          channel: null,
+          durationSeconds: null,
+          description: ""
+        };
 
         try {
           const transcript = await resolveTranscript(youtubeUrl, captionMode, c.env, input.lang?.trim() || undefined);
           sourceAudit = transcriptAuditFromResult(transcript);
           transcriptPreview = transcript.text;
+          if ("title" in sourceAudit) videoInfo.title = sourceAudit.title ?? null;
+          if ("stats" in sourceAudit) videoInfo.durationSeconds = sourceAudit.stats.durationSeconds ?? null;
+          // 字幕一就绪（命中缓存时几乎瞬时）就把 UI 推进到「理解要求」——后面的内容画像/蒸馏是 LLM 调用，
+          // 不该还挂在「拉取字幕」上让人误以为在抓字幕。stream-only（不落 D1），最终 status 再带上 profile。
+          events.write("status", {
+            stage: "source",
+            sourceAudit,
+            transcriptPreview,
+            transcriptChars: transcriptPreview.length,
+            transcriptTokens: estimateTokens(transcriptPreview),
+            profile: null,
+            youtubeUrl,
+            generationRequest
+          });
           // 长字幕 + 真实 LLM → 走多阶段管线（含内容画像 + 章节对齐 + 排版决策）；
           // 短字幕 / mock 模式 → 单次生成。forceMode(评测台) 可强制 oneshot/quick/deep。
           const usePipeline =
@@ -161,6 +190,14 @@ generateRoutes.post("/generate", async (c) => {
             } catch {
               /* metadata 失败不影响生成 */
             }
+            if (metadata) {
+              videoInfo = {
+                title: metadata.title ?? videoInfo.title,
+                channel: metadata.channel ?? metadata.uploader ?? videoInfo.channel,
+                durationSeconds: metadata.durationSeconds ?? videoInfo.durationSeconds,
+                description: metadata.description ?? ""
+              };
+            }
             // 内容画像：决定排版（对话/报告）+ 说话人归属（客观门控、安全兜底）。
             const profile = await profileContent(
               {
@@ -173,10 +210,27 @@ generateRoutes.post("/generate", async (c) => {
               c.env
             );
             profileView = profile;
+            // 续传钩子：规划完成 + 每章完成都把 ResumePlan 落库（含来源审计/画像，供 resume 回显侧栏）。
+            const compactProfile = {
+              contentType: profile.contentType,
+              format: profile.format,
+              guestName: profile.guestName,
+              participants: profile.participants,
+              chapterCount: profile.chapters.length,
+              reason: profile.reason
+            };
             articleStream = runArticlePipeline(
               { transcript, requirements: normalizedRequirements, provider, tone, mode: pipelineMode, outputLang, profile },
               c.env,
-              (stage) => events.write("stage", stage)
+              (stage) => events.write("stage", stage),
+              {
+                onPlan: async (plan) => {
+                  plan.sourceAudit = sourceAudit;
+                  plan.profileView = compactProfile;
+                  await contextStore.saveResumePlan(jobId, plan);
+                },
+                onItem: async (_i, _item, plan) => contextStore.saveResumePlan(jobId, plan)
+              }
             );
           } else {
             articleStream = streamArticle(provider, { transcript, requirements: normalizedRequirements, tone, outputLang }, c.env);
@@ -212,8 +266,8 @@ generateRoutes.post("/generate", async (c) => {
           provider === "deepseek"
             ? "deepseek-chat"
             : c.env.GEMINI_MODE === "real"
-              ? "gemini-2.5-flash"
-              : "gemini-2.5-flash (mock)";
+              ? "Gemini（多模型自动择优）"
+              : "gemini (mock)";
         const jobTitle = "title" in sourceAudit ? (sourceAudit.title ?? undefined) : undefined;
 
         await contextStore.createJob({
@@ -227,6 +281,13 @@ generateRoutes.post("/generate", async (c) => {
           model: usedModel
         });
         jobCreated = true;
+
+        // 存一份 job-meta（截断字幕 + 来源审计 + 视频信息）→ 历史/控制台右侧复刻工作台面板（非致命）。
+        try {
+          await contextStore.saveJobMeta(jobId, { transcriptPreview: transcriptPreview ?? "", sourceAudit, videoInfo });
+        } catch {
+          /* meta 落库失败不影响生成 */
+        }
 
         await emit("job", {
           status: "running",
@@ -270,6 +331,7 @@ generateRoutes.post("/generate", async (c) => {
             lastSavedChars = chars;
             await contextStore.savePartial(jobId, markdown);
             events.write("checkpoint", { chars });
+            refreshSlot(c.env, slotId); // 心跳续期：证明生成还活着，槽位不被短 TTL 回收
           }
         }
 
@@ -296,7 +358,8 @@ generateRoutes.post("/generate", async (c) => {
           try {
             events.write("stage", { stage: "judge" });
             const score = await judgeArticle(markdown, normalizedRequirements, provider, c.env);
-            await emit("score", score as unknown as Record<string, unknown>);
+            // 透明化自检模型来源（含跨 provider 互备：gemini 没额度会自动用 deepseek 评）。
+            await emit("score", { ...score, model: usedModel } as unknown as Record<string, unknown>);
           } catch {
             /* 评审失败不影响文章 */
           }
@@ -305,6 +368,27 @@ generateRoutes.post("/generate", async (c) => {
         // 降级感知：正文里含失败标记 → 告诉前端「部分章节失败」，可弹提示/引导重试（不再静默）。
         const failedSections = markdown.split(CHAPTER_FAILED_MARKER).length - 1;
         await emit("done", { status: "completed", chars, articleTitle, degraded: failedSections > 0, failedSections });
+
+        // 报告完成后，用同一 provider **预生成全部章节 5W1H**（存库 + 边生成边下推）——
+        // 用户点击即时展示、刷新/历史/控制台也带着，不再点一次等一次。在 done 之后做，不挡用户先读正文。
+        if (willCallRealApi(provider, c.env) && markdown.trim() && sections.length) {
+          // 自适应扇出：不再一次性 Promise.all 并发 N 个章节（会拉高内存峰值 + 撞 6 连接硬限），
+          // 改用 probeCapacity 推导的有界并发池——快环境多并发、受限环境收住，稳不挂。
+          await mapPool(sections, probeCapacity(c.env).fanoutConcurrency, async (section) => {
+            try {
+              let summary = await contextStore.getSummary(jobId, section.id);
+              if (!summary) {
+                const summaryCtx = await contextStore.getSummaryContext(jobId, section.id);
+                if (!summaryCtx) return;
+                summary = FiveWOneHSchema.parse(await generateFiveWOneH(provider, summaryCtx, tone, c.env));
+                await contextStore.saveSummary(jobId, section.id, summary);
+              }
+              events.write("summary", { sectionId: section.id, summary });
+            } catch {
+              /* 单章 5W1H 失败不影响其它章节；用户仍可点击时按需重试 */
+            }
+          });
+        }
       } catch (error) {
         const appError = toAppError(error);
         if (jobCreated) {
@@ -320,9 +404,18 @@ generateRoutes.post("/generate", async (c) => {
           });
         }
       } finally {
-        await releaseSlot(c.env, slot.slotId); // 释放并发槽位
-        controller.close();
+        await releaseSlot(c.env, slotId); // 释放并发槽位（让队首晋升）
+        try {
+          controller.close();
+        } catch {
+          /* 已被 cancel 关闭 */
+        }
       }
+    },
+    async cancel() {
+      // 客户端断开：立刻释放槽位让队首晋升，不必等 6min TTL（抗「开连接占坑」式滥用）。
+      // 正在跑的生成会在下次 enqueue 到已关闭 controller 时抛错 → 自行停止，不浪费算力。
+      await releaseSlot(c.env, slotId);
     }
   });
 

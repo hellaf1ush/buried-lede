@@ -5,10 +5,11 @@
   "type": "module",
   "scripts": {
     "build": "vite build",
-    "deploy": "npm run build && wrangler deploy",
-    "deploy:real": "npm run build && wrangler deploy --keep-vars --var GEMINI_MODE:real",
+    "deploy": "bash scripts/deploy.sh",
+    "deploy:real": "bash scripts/deploy.sh --real",
     "dev": "npm run build && wrangler dev --local",
     "eval": "vitest run test/eval.test.ts",
+    "smoke:resume": "node scripts/resume-smoke.mjs",
     "start:local": "bash scripts/start-local.sh",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"

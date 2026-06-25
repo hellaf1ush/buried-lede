@@ -18,8 +18,28 @@ import {
 const deepseekUrl = "https://api.deepseek.com/chat/completions";
 const model = "deepseek-chat";
 
+// DeepSeek 多 key：统一用 DEEPSEEK_API_KEYS（JSON 字符串数组），与 Gemini 对称。
+// DeepSeek 额度充足，故只轮转分摊、不做冷却。
+function deepseekKeys(env: Env): string[] {
+  const raw = env.DEEPSEEK_API_KEYS;
+  if (!raw) return [];
+  try {
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return [];
+    return [...new Set(arr.map((k) => (typeof k === "string" ? k.trim() : "")).filter(Boolean))];
+  } catch {
+    return [];
+  }
+}
+
 export function deepseekAvailable(env: Env): boolean {
-  return Boolean(env.DEEPSEEK_API_KEY);
+  return deepseekKeys(env).length > 0;
+}
+
+let deepseekKeyCursor = 0;
+function pickDeepseekKey(env: Env): string {
+  const keys = deepseekKeys(env);
+  return keys[deepseekKeyCursor++ % keys.length]; // 每调用轮转一个 key
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -35,7 +55,7 @@ async function callDeepseek(env: Env, body: Record<string, unknown>): Promise<Re
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${env.DEEPSEEK_API_KEY}`
+          Authorization: `Bearer ${pickDeepseekKey(env)}` // 每次尝试轮转 key，限流时换一个重试
         },
         body: JSON.stringify({ model, ...body }),
         signal: controller.signal
@@ -176,24 +196,30 @@ async function* streamOpenAiSseText(response: Response): AsyncGenerator<string> 
   let buffer = "";
   const reader = response.body!.getReader();
 
-  while (true) {
-    const { done, value } = await readWithTimeout(reader, STREAM_IDLE_MS);
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() ?? "";
+  try {
+    while (true) {
+      const { done, value } = await readWithTimeout(reader, STREAM_IDLE_MS);
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
 
-    for (const line of lines) {
-      if (!line.startsWith("data:")) continue;
-      const data = line.slice(5).trim();
-      if (!data || data === "[DONE]") continue;
-      try {
-        const json = JSON.parse(data) as { choices?: Array<{ delta?: { content?: string } }> };
-        const text = json.choices?.[0]?.delta?.content ?? "";
-        if (text) yield text;
-      } catch {
-        // 跳过非完整 JSON 行
+      for (const line of lines) {
+        if (!line.startsWith("data:")) continue;
+        const data = line.slice(5).trim();
+        if (!data || data === "[DONE]") continue;
+        try {
+          const json = JSON.parse(data) as { choices?: Array<{ delta?: { content?: string } }> };
+          const text = json.choices?.[0]?.delta?.content ?? "";
+          if (text) yield text;
+        } catch {
+          // 跳过非完整 JSON 行
+        }
       }
     }
+  } finally {
+    // 关键：上游 break（单章超硬上限）/异常会 .return() 本生成器——必须 cancel reader，
+    // 否则 SSE 缓冲 + 流锁泄漏，长视频/并发下累积撞 128MB（exceededResources）。
+    await reader.cancel().catch(() => {});
   }
 }

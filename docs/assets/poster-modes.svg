@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 470" font-family="Inter,'Noto Sans SC',system-ui,sans-serif">
+  <defs>
+    <radialGradient id="g3" cx="85%" cy="100%" r="55%"><stop offset="0" stop-color="#10b981" stop-opacity="0.15"/><stop offset="1" stop-color="#10b981" stop-opacity="0"/></radialGradient>
+    <pattern id="grid3" width="34" height="34" patternUnits="userSpaceOnUse"><path d="M34 0H0V34" fill="none" stroke="#ffffff" stroke-opacity="0.025"/></pattern>
+  </defs>
+  <rect width="1200" height="470" fill="#0c0e11"/><rect width="1200" height="470" fill="url(#grid3)"/><rect width="1200" height="470" fill="url(#g3)"/>
+
+  <text x="60" y="60" font-family="Newsreader,'Noto Serif SC',Georgia,serif" font-size="34" font-weight="700" fill="#f1efe8">可调，但克制</text>
+  <text x="62" y="88" font-size="14.5" fill="#9aa1ab">字幕来源 · 模型 · 文风 · 输出语言 · 生成深度 —— 全部可配，默认即一键最佳体验</text>
+
+  <!-- requirement + templates -->
+  <text x="60" y="132" font-size="12.5" font-weight="600" fill="#9aa1ab">生成要求（自由文本，自动安全隔离）</text>
+  <rect x="60" y="142" width="1080" height="52" rx="11" fill="rgba(0,0,0,0.25)" stroke="rgba(255,255,255,0.08)"/>
+  <text x="80" y="166" font-size="13" fill="#bcc2cc">面向 AI 产品经理与投资人的深度商业杂志稿：提炼核心论点，保留关键数据与专名，</text>
+  <text x="80" y="184" font-size="13" fill="#bcc2cc">逻辑清晰、有洞察、不堆砌辞藻。</text>
+
+  <g font-size="12">
+    <rect x="60" y="206" width="108" height="28" rx="8" fill="rgba(61,220,151,0.12)" stroke="rgba(61,220,151,0.45)"/><text x="114" y="224" text-anchor="middle" fill="#3ddc97">深度商业杂志</text>
+    <rect x="176" y="206" width="92" height="28" rx="8" fill="rgba(255,255,255,0.035)" stroke="rgba(255,255,255,0.08)"/><text x="222" y="224" text-anchor="middle" fill="#9aa1ab">通俗科普</text>
+    <rect x="276" y="206" width="92" height="28" rx="8" fill="rgba(255,255,255,0.035)" stroke="rgba(255,255,255,0.08)"/><text x="322" y="224" text-anchor="middle" fill="#9aa1ab">高管速览</text>
+    <rect x="376" y="206" width="92" height="28" rx="8" fill="rgba(255,255,255,0.035)" stroke="rgba(255,255,255,0.08)"/><text x="422" y="224" text-anchor="middle" fill="#9aa1ab">学术严谨</text>
+    <rect x="476" y="206" width="92" height="28" rx="8" fill="rgba(255,255,255,0.035)" stroke="rgba(255,255,255,0.08)"/><text x="522" y="224" text-anchor="middle" fill="#9aa1ab">对话纪要</text>
+  </g>
+
+  <!-- segmented control helper rows -->
+  <!-- row1: 字幕来源 -->
+  <text x="60" y="280" font-size="12.5" font-weight="600" fill="#9aa1ab">字幕来源</text>
+  <rect x="60" y="290" width="520" height="40" rx="11" fill="rgba(255,255,255,0.035)" stroke="rgba(255,255,255,0.08)"/>
+  <rect x="66" y="296" width="168" height="28" rx="8" fill="#1d222a" stroke="rgba(255,255,255,0.15)"/>
+  <circle cx="92" cy="310" r="3.5" fill="#3ddc97"/><text x="150" y="314" text-anchor="middle" font-size="12.5" fill="#e8eaed">自动（推荐）</text>
+  <text x="320" y="314" text-anchor="middle" font-size="12.5" fill="#9aa1ab">自研服务</text>
+  <text x="500" y="314" text-anchor="middle" font-size="12.5" fill="#9aa1ab">示例字幕</text>
+
+  <!-- row1b: 模型 -->
+  <text x="620" y="280" font-size="12.5" font-weight="600" fill="#9aa1ab">模型</text>
+  <rect x="620" y="290" width="280" height="40" rx="11" fill="rgba(255,255,255,0.035)" stroke="rgba(255,255,255,0.08)"/>
+  <rect x="626" y="296" width="134" height="28" rx="8" fill="#1d222a" stroke="rgba(255,255,255,0.15)"/>
+  <circle cx="652" cy="310" r="3.5" fill="#3ddc97"/><text x="700" y="314" text-anchor="middle" font-size="12.5" fill="#e8eaed">Gemini</text>
+  <text x="830" y="314" text-anchor="middle" font-size="12.5" fill="#9aa1ab">DeepSeek</text>
+
+  <!-- row1c: 输出语言 -->
+  <text x="940" y="280" font-size="12.5" font-weight="600" fill="#9aa1ab">输出语言</text>
+  <rect x="940" y="290" width="200" height="40" rx="11" fill="rgba(0,0,0,0.25)" stroke="rgba(255,255,255,0.08)"/>
+  <text x="960" y="314" font-size="12.5" fill="#e8eaed">中文（默认）</text>
+  <text x="1120" y="314" text-anchor="end" font-size="12" fill="#646b76">▾</text>
+
+  <!-- row2: 文风 -->
+  <text x="60" y="368" font-size="12.5" font-weight="600" fill="#9aa1ab">文风档位（temperature）</text>
+  <rect x="60" y="378" width="360" height="40" rx="11" fill="rgba(255,255,255,0.035)" stroke="rgba(255,255,255,0.08)"/>
+  <text x="120" y="402" text-anchor="middle" font-size="12.5" fill="#9aa1ab">严谨</text>
+  <rect x="186" y="384" width="108" height="28" rx="8" fill="#1d222a" stroke="rgba(255,255,255,0.15)"/><circle cx="212" cy="398" r="3.5" fill="#3ddc97"/><text x="248" y="402" text-anchor="middle" font-size="12.5" fill="#e8eaed">均衡</text>
+  <text x="360" y="402" text-anchor="middle" font-size="12.5" fill="#9aa1ab">活跃</text>
+
+  <!-- row2b: 生成深度 -->
+  <text x="460" y="368" font-size="12.5" font-weight="600" fill="#9aa1ab">生成深度</text>
+  <rect x="460" y="378" width="300" height="40" rx="11" fill="rgba(255,255,255,0.035)" stroke="rgba(255,255,255,0.08)"/>
+  <rect x="466" y="384" width="144" height="28" rx="8" fill="#1d222a" stroke="rgba(255,255,255,0.15)"/><circle cx="492" cy="398" r="3.5" fill="#3ddc97"/><text x="540" y="402" text-anchor="middle" font-size="12.5" fill="#e8eaed">快速概览</text>
+  <text x="680" y="402" text-anchor="middle" font-size="12.5" fill="#9aa1ab">深度精读</text>
+
+  <!-- output langs chips -->
+  <g font-size="11" fill="#646b76">
+    <text x="788" y="402">输出语言支持</text>
+    <text x="788" y="402" dx="78" fill="#9aa1ab">中 · En · 日 · 한 · Es · Fr · De</text>
+  </g>
+</svg>

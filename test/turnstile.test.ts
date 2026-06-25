@@ -13,8 +13,12 @@ describe("Turnstile 可选人机验证", () => {
     ).rejects.toMatchObject({ status: 403 });
   });
 
-  it("sitekey 透出供前端渲染", () => {
-    expect(turnstileSiteKey({ TURNSTILE_SITEKEY: "k" } as CloudflareBindings)).toBe("k");
+  it("sitekey 仅在启用（配了 secret）时透出，否则 null（本地/未启用 bypass）", () => {
+    expect(
+      turnstileSiteKey({ TURNSTILE_SITEKEY: "k", TURNSTILE_SECRET: "s" } as CloudflareBindings)
+    ).toBe("k");
+    // 有 sitekey 但没 secret → 不会被后端校验，不透出，前端跳过 widget
+    expect(turnstileSiteKey({ TURNSTILE_SITEKEY: "k" } as CloudflareBindings)).toBeNull();
     expect(turnstileSiteKey({} as CloudflareBindings)).toBeNull();
   });
 });

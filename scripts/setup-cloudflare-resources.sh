@@ -30,7 +30,7 @@ echo
 
 echo "6. Configure secrets:"
 echo "wrangler secret put GEMINI_API_KEY"
-echo "wrangler secret put ADMIN_TOKEN"
+echo "# ADMIN_TOKEN 由 scripts/deploy.sh 作为参数写入（命令行 > 环境变量 > .dev.vars），勿手动硬编码。"
 echo "# Optional Webshare proxy secrets:"
 echo "wrangler secret put WEBSHARE_PROXY_HOST"
 echo "wrangler secret put WEBSHARE_PROXY_PORT"
@@ -38,5 +38,6 @@ echo "wrangler secret put WEBSHARE_USERNAME"
 echo "wrangler secret put WEBSHARE_PASSWORD"
 echo
 
-echo "7. Deploy:"
-echo "npm run deploy"
+echo "7. Deploy (会顺带写入 ADMIN_TOKEN secret):"
+echo "npm run deploy           # 读 .dev.vars 的 ADMIN_TOKEN"
+echo "./scripts/deploy.sh <admin-token>   # 或显式传口令"

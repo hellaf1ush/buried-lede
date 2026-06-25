@@ -17,10 +17,7 @@ import {
   type YouTubeVideoArticleInput
 } from "./prompts";
 
-const geminiStreamUrl =
-  "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse";
-const geminiGenerateUrl = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent";
-
+// 模型已不再硬编码在 URL 里：由 gemini-key-pool 的多模型池按优先级 + 冷却择优（见 fetchGeminiWithKeyPool）。
 export async function* geminiStreamArticle(input: ArticleInput, env: Env): AsyncGenerator<string> {
   if (env.GEMINI_MODE !== "real") {
     yield* mockArticle(input);
@@ -29,7 +26,7 @@ export async function* geminiStreamArticle(input: ArticleInput, env: Env): Async
 
   const response = await fetchGeminiWithKeyPool(
     {
-      url: geminiStreamUrl,
+      endpoint: "stream",
       init: {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -60,7 +57,8 @@ export async function* geminiStreamArticleFromYouTubeUrl(
 
   const response = await fetchGeminiWithKeyPool(
     {
-      url: geminiStreamUrl,
+      endpoint: "stream",
+      model: "gemini-2.5-flash", // 视频理解需固定到支持视频的模型，不走多模型池
       init: {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -90,7 +88,7 @@ export async function geminiGenerateFiveWOneH(context: FiveWOneHContext, tone: s
 
   const response = await fetchGeminiWithKeyPool(
     {
-      url: geminiGenerateUrl,
+      endpoint: "generate",
       init: {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -128,7 +126,7 @@ export async function geminiGenerateJson(
 ): Promise<unknown> {
   const response = await fetchGeminiWithKeyPool(
     {
-      url: geminiGenerateUrl,
+      endpoint: "generate",
       init: {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -158,7 +156,7 @@ export async function* geminiStreamText(
 ): AsyncGenerator<string> {
   const response = await fetchGeminiWithKeyPool(
     {
-      url: geminiStreamUrl,
+      endpoint: "stream",
       init: {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -181,21 +179,27 @@ async function* streamGeminiSseText(response: Response): AsyncGenerator<string> 
   let buffer = "";
   const reader = response.body!.getReader();
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() ?? "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
 
-    for (const line of lines) {
-      if (!line.startsWith("data:")) continue;
-      const data = line.slice(5).trim();
-      if (!data || data === "[DONE]") continue;
-      const json = JSON.parse(data) as { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> };
-      const text = json.candidates?.[0]?.content?.parts?.map((part) => part.text ?? "").join("") ?? "";
-      if (text) yield text;
+      for (const line of lines) {
+        if (!line.startsWith("data:")) continue;
+        const data = line.slice(5).trim();
+        if (!data || data === "[DONE]") continue;
+        const json = JSON.parse(data) as { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> };
+        const text = json.candidates?.[0]?.content?.parts?.map((part) => part.text ?? "").join("") ?? "";
+        if (text) yield text;
+      }
     }
+  } finally {
+    // 关键：上游 break（单章超硬上限）/异常会 .return() 本生成器——必须 cancel reader，
+    // 否则 SSE 缓冲 + 流锁泄漏，长视频/并发下累积撞 128MB（exceededResources）。
+    await reader.cancel().catch(() => {});
   }
 }
 

@@ -4,6 +4,7 @@ import { FIVE_W_ONE_H_PROMPT_VERSION } from "../prompts/five-w-one-h";
 import type { FiveWOneH } from "../schemas/five-w-one-h";
 import type { GenerationRequirements } from "../schemas/generation-requirements";
 import type { StreamEvent, StreamEventType } from "../schemas/stream-event";
+import type { ResumePlan } from "./llm/pipeline";
 import type { SectionDraft } from "./section-parser";
 
 type CreateJobInput = {
@@ -28,11 +29,35 @@ type SectionRecord = SnapshotSection & {
   markdown: string;
 };
 
+// 视频信息 + 截断字幕原文：生成时存一份，供历史/控制台右侧复刻工作台的「字幕原文 / 来源审计 / 视频信息」面板。
+export type JobVideoInfo = {
+  title: string | null;
+  channel: string | null;
+  durationSeconds: number | null;
+  description: string;
+};
+export type JobMeta = {
+  transcriptPreview: string;
+  sourceAudit: unknown;
+  videoInfo: JobVideoInfo;
+};
+
 export type JobSnapshot = {
   jobId: string;
   status: string;
+  title: string | null;
+  model: string;
+  transcriptSource: string;
+  captionMode: string;
+  createdAt: string;
+  completedAt: string | null;
+  chars: number;
   markdown: string;
   sections: SnapshotSection[];
+  summaries: Record<string, FiveWOneH>;
+  transcriptPreview: string | null;
+  sourceAudit: unknown;
+  videoInfo: JobVideoInfo | null;
   lastSeq: number;
   recoverable: boolean;
 };
@@ -112,6 +137,49 @@ export class ContextStore {
       .run();
   }
 
+  // 断点续传计划：规划完成时写入、每章完成时更新；任一章失败/中断后 resume 据此只补未完成章节。
+  // 存 job-meta（截断字幕 + 来源审计 + 视频信息），供历史/控制台右侧渲染（与正文同 72h 留存）。
+  async saveJobMeta(jobId: string, meta: JobMeta): Promise<void> {
+    const payload: JobMeta = {
+      transcriptPreview: (meta.transcriptPreview ?? "").slice(0, 8000), // 截断，避免把整篇长字幕塞 KV
+      sourceAudit: meta.sourceAudit ?? null,
+      videoInfo: {
+        title: meta.videoInfo.title,
+        channel: meta.videoInfo.channel,
+        durationSeconds: meta.videoInfo.durationSeconds,
+        description: (meta.videoInfo.description ?? "").slice(0, 2500)
+      }
+    };
+    await this.env.ARTICLE_KV.put(metaKey(jobId), JSON.stringify(payload), { expirationTtl: 60 * 60 * 72 });
+  }
+
+  async getJobMeta(jobId: string): Promise<JobMeta | null> {
+    const raw = await this.env.ARTICLE_KV.get(metaKey(jobId));
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as JobMeta;
+    } catch {
+      return null;
+    }
+  }
+
+  async saveResumePlan(jobId: string, plan: ResumePlan): Promise<void> {
+    await this.env.ARTICLE_KV.put(resumeKey(jobId), JSON.stringify(plan), { expirationTtl: 60 * 60 * 24 });
+  }
+
+  async getResumePlan(jobId: string): Promise<ResumePlan | null> {
+    const raw = await this.env.ARTICLE_KV.get(resumeKey(jobId));
+    return raw ? (JSON.parse(raw) as ResumePlan) : null;
+  }
+
+  // 续传时取该 job 已有的最大事件序号，续写从此接着排（events 主键是 (job_id, seq)）。
+  async getLastSeq(jobId: string): Promise<number> {
+    const row = await this.env.DB.prepare("SELECT MAX(seq) AS lastSeq FROM events WHERE job_id = ?")
+      .bind(jobId)
+      .first<{ lastSeq: number | null }>();
+    return row?.lastSeq ?? 0;
+  }
+
   // 保存本次生成的具名说话人（仅单嘉宾高置信时非空）；供 5W1H 的 Who 安全门控。
   async saveSpeaker(jobId: string, speaker: string): Promise<void> {
     if (!speaker) return;
@@ -188,6 +256,20 @@ export class ContextStore {
     };
   }
 
+  // 取该 job 已存的全部章节 5W1H（供快照/历史/控制台一次性带出，无需逐章点击再拉）。
+  async getSummaries(jobId: string): Promise<Record<string, FiveWOneH>> {
+    const rows = await this.env.DB.prepare(
+      "SELECT section_id AS sectionId, who, what, when_text, where_text, why, how FROM summaries WHERE job_id = ?"
+    )
+      .bind(jobId)
+      .all<{ sectionId: string; who: string; what: string; when_text: string; where_text: string; why: string; how: string }>();
+    const out: Record<string, FiveWOneH> = {};
+    for (const r of rows.results ?? []) {
+      out[r.sectionId] = { who: r.who, what: r.what, when: r.when_text, where: r.where_text, why: r.why, how: r.how };
+    }
+    return out;
+  }
+
   async saveSummary(jobId: string, sectionId: string, summary: FiveWOneH): Promise<void> {
     await this.env.DB.prepare(
       `INSERT OR REPLACE INTO summaries (
@@ -251,9 +333,22 @@ export class ContextStore {
   }
 
   async getSnapshot(jobId: string): Promise<JobSnapshot | null> {
-    const job = await this.env.DB.prepare("SELECT id, status FROM jobs WHERE id = ?")
+    const job = await this.env.DB.prepare(
+      `SELECT id, status, title, model, transcript_source AS transcriptSource,
+              caption_mode AS captionMode, created_at AS createdAt, completed_at AS completedAt
+       FROM jobs WHERE id = ?`
+    )
       .bind(jobId)
-      .first<{ id: string; status: string }>();
+      .first<{
+        id: string;
+        status: string;
+        title: string | null;
+        model: string;
+        transcriptSource: string;
+        captionMode: string;
+        createdAt: string;
+        completedAt: string | null;
+      }>();
 
     if (!job) return null;
 
@@ -271,11 +366,24 @@ export class ContextStore {
       .bind(jobId)
       .all<SnapshotSection>();
 
+    const meta = await this.getJobMeta(jobId);
+
     return {
       jobId,
       status: job.status,
+      title: job.title,
+      model: job.model,
+      transcriptSource: job.transcriptSource,
+      captionMode: job.captionMode,
+      createdAt: job.createdAt,
+      completedAt: job.completedAt,
+      chars: markdown.length,
       markdown,
       sections: sectionRows.results ?? [],
+      summaries: await this.getSummaries(jobId),
+      transcriptPreview: meta?.transcriptPreview ?? null,
+      sourceAudit: meta?.sourceAudit ?? null,
+      videoInfo: meta?.videoInfo ?? null,
       lastSeq: eventRow?.lastSeq ?? 0,
       recoverable: Boolean(markdown)
     };
@@ -389,6 +497,8 @@ export function makeStoredEvent(
 const partialKey = (jobId: string) => `article:${jobId}:partial`;
 const finalKey = (jobId: string) => `article:${jobId}:markdown`;
 const speakerKey = (jobId: string) => `article:${jobId}:speaker`;
+const resumeKey = (jobId: string) => `article:${jobId}:resume`;
+const metaKey = (jobId: string) => `article:${jobId}:meta`;
 
 function parseVideoIdForStorage(url: string): string | null {
   try {

@@ -13,11 +13,11 @@ import type {
   Notify,
   TranscriptDebugResult
 } from "../types";
-import { formatPayload, formatTime, formatTransport } from "../lib";
+import { formatPayload, formatTime, formatTransport, parseSourceAudit } from "../lib";
 import { Icon } from "../Icon";
 import type { IconName } from "../Icon";
 import { markdownToSafeHtml } from "../../utils/sanitize";
-import { SideFiveW } from "./reading";
+import { SideAudit, SideFiveW, SideTranscript } from "./reading";
 
 // 控制台「字幕调试」：只拉字幕、不生成文章，方便用多个视频快速验证抓取链路。
 export function TranscriptDebugPanel({ token, notify }: { token: string; notify: Notify }) {
@@ -28,7 +28,7 @@ export function TranscriptDebugPanel({ token, notify }: { token: string; notify:
   const [error, setError] = useState<string | null>(null);
 
   const modes: CaptionMode[] = ["service", "auto", "fixture"];
-  const modeLabel: Record<CaptionMode, string> = { service: "香港服务", auto: "自动", fixture: "示例" };
+  const modeLabel: Record<CaptionMode, string> = { service: "自研服务", auto: "自动", fixture: "示例" };
 
   async function fetchTranscript() {
     setLoading(true);
@@ -337,6 +337,11 @@ export function JobSnapshotPanel(props: { selectedJob: AdminJob | null; snapshot
     setFivewOpen(null);
   }, [jobId]);
 
+  // 预生成的 5W1H 随快照带出，点击即时展示（与工作台/历史一致）。
+  useEffect(() => {
+    if (props.snapshot?.summaries && Object.keys(props.snapshot.summaries).length) setSummaries(props.snapshot.summaries);
+  }, [props.snapshot]);
+
   async function toggleFiveW(sectionId: string) {
     setFivewOpen((cur) => (cur === sectionId ? null : sectionId));
     if (!jobId || summaries[sectionId]) return;
@@ -388,6 +393,17 @@ export function JobSnapshotPanel(props: { selectedJob: AdminJob | null; snapshot
             <div className="paper" dangerouslySetInnerHTML={{ __html: markdownToSafeHtml(props.snapshot.markdown) }} />
           </div>
           <div>
+            {/* 视频信息 + 来源审计 + 字幕原文：与工作台/历史一致 */}
+            {props.snapshot.videoInfo && (props.snapshot.videoInfo.title || props.snapshot.videoInfo.channel || props.snapshot.videoInfo.description) && (
+              <div className="sideCard quiet" style={{ marginBottom: "12px" }}>
+                <div className="sideHead"><h3>视频信息</h3></div>
+                {props.snapshot.videoInfo.title && <div className="dRow"><Icon name="doc" /><span className="k">标题</span><span className="v">{props.snapshot.videoInfo.title}</span></div>}
+                {props.snapshot.videoInfo.channel && <div className="dRow"><Icon name="spark" /><span className="k">频道</span><span className="v">{props.snapshot.videoInfo.channel}</span></div>}
+                {props.snapshot.videoInfo.description && <pre className="videoDesc">{props.snapshot.videoInfo.description}</pre>}
+              </div>
+            )}
+            {parseSourceAudit(props.snapshot.sourceAudit) && <div style={{ marginBottom: "12px" }}><SideAudit source={parseSourceAudit(props.snapshot.sourceAudit)} /></div>}
+            {props.snapshot.transcriptPreview && <div style={{ marginBottom: "12px" }}><SideTranscript preview={props.snapshot.transcriptPreview} segmentCount={null} /></div>}
             <SideFiveW sections={props.snapshot.sections ?? []} summaries={summaries} fivewOpen={fivewOpen} onToggle={toggleFiveW} />
             <h3 style={{ fontFamily: "var(--font-read)", fontSize: "14px", margin: "20px 0 12px", color: "var(--muted)" }}>事件流</h3>
             {props.events.slice(-8).map((event) => (

@@ -59,10 +59,12 @@ export type ContentSourceAudit =
 export type StreamEvent = {
   jobId: string;
   seq: number;
-  type: "job" | "status" | "requirements" | "stage" | "delta" | "checkpoint" | "sections" | "score" | "done" | "error";
+  type: "job" | "status" | "requirements" | "stage" | "delta" | "checkpoint" | "queue" | "sections" | "summary" | "score" | "done" | "error";
   payload: Record<string, unknown>;
 };
-export type PipelineStage = { stage: string; done?: number; total?: number; label?: string };
+// 蒸馏出的写作规格（题目四类约束：任务类型/输出风格/目标受众/约束条件）。
+export type GenSpecView = { taskType: string; style: string; audience: string; lengthHint: string; focusPoints: string[]; avoid: string[] };
+export type PipelineStage = { stage: string; done?: number; total?: number; label?: string; summary?: string; spec?: GenSpecView };
 export type ContentProfileView = {
   contentType: string;
   format: "dialogue" | "report";
@@ -75,6 +77,7 @@ export type ArticleScore = {
   overall: number;
   dimensions: Array<{ name: string; score: number; reason: string }>;
   suggestions: string[];
+  model?: string; // 自检所用模型（透明化来源）
 };
 
 export type SectionSummary = { id: string; idx: number; title: string; level: number };
@@ -90,11 +93,24 @@ export type SavedPartial = { jobId: string; lastSeq: number; partialMarkdown: st
 export type JobSnapshot = {
   jobId: string;
   status: string;
+  title?: string | null;
+  model?: string;
+  transcriptSource?: string;
+  captionMode?: string;
+  createdAt?: string;
+  completedAt?: string | null;
+  chars?: number;
   markdown: string;
   sections: SectionSummary[];
+  summaries?: Record<string, FiveWOneH>;
+  transcriptPreview?: string | null;
+  sourceAudit?: unknown;
+  videoInfo?: JobVideoInfo | null;
   lastSeq: number;
   recoverable: boolean;
 };
+
+export type JobVideoInfo = { title: string | null; channel: string | null; durationSeconds: number | null; description: string };
 
 export type AdminJob = {
   id: string;

@@ -1,6 +1,8 @@
 export const partialStorageKey = "yt_article_partial_v1";
 export const adminTokenKey = "tf_admin_token";
 export const historyStorageKey = "lede_history_v1";
+// 示例字幕只内置了这一支演示视频；选「示例字幕」时 URL 锁定为它。
+export const FIXTURE_DEMO_URL = "https://www.youtube.com/watch?v=xRh2sVcNXQ8";
 
 // 生成要求的风格模板：一键填入「生成要求」文本框，省去用户全部自己写。第一个为默认。
 export const STYLE_TEMPLATES: Array<{ label: string; value: string }> = [
@@ -28,6 +30,6 @@ export const PIPELINE_KEYS = ["distill", "chunk", "map", "plan", "write", "judge
 
 // 鉴权/验证类错误：跟抓取链路无关，给「返回表单」而非「换源降级」。
 export const AUTH_ERROR_CODES = ["invalid_request", "turnstile_failed", "rate_limited", "unauthorized", "forbidden"];
-// 抓取链路类错误：换源降级（香港服务 / 示例字幕）才对症。
+// 抓取链路类错误：换源降级（自研服务 / 示例字幕）才对症。
 export const DOWNGRADEABLE_ERROR_CODES = ["captcha_or_blocked", "proxy_unavailable", "no_caption", "region_limited", "stream_interrupted"];
 export const canDowngradeError = (code: string | undefined): boolean => (code ? DOWNGRADEABLE_ERROR_CODES.includes(code) : false);

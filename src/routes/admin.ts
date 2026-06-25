@@ -6,6 +6,9 @@ import { externalServiceAvailable, fetchExternalServiceMetadata } from "../servi
 import { resolveTranscript } from "../services/transcript";
 import type { CaptionMode, TranscriptProviderAttempt } from "../services/transcript";
 import { AppError, toAppError } from "../utils/errors";
+import { checkAdminToken } from "../utils/auth";
+import { probeCapacity } from "../services/capacity";
+import { concurrencyStatus } from "../services/concurrency";
 
 const captionModes: CaptionMode[] = ["auto", "service", "fixture"];
 
@@ -17,7 +20,8 @@ export const adminRoutes = new Hono<{ Bindings: Env }>();
 
 adminRoutes.use("*", async (c, next) => {
   const token = c.req.header("authorization")?.replace(/^Bearer\s+/i, "");
-  if (!c.env.ADMIN_TOKEN || token !== c.env.ADMIN_TOKEN) {
+  // 常量时间比较，避免 `===` 短路造成的计时侧信道（逐位爆破 token）。
+  if (!checkAdminToken(c.env.ADMIN_TOKEN, token)) {
     return c.json({ error: "admin_unauthorized" }, 401);
   }
   await next();
@@ -117,7 +121,9 @@ async function getSystemStatus(env: Env) {
       kv: Boolean(env.ARTICLE_KV),
       assets: Boolean(env.ASSETS)
     },
-    gemini
+    gemini,
+    capacity: probeCapacity(env), // 探测到的核数 + 自适应推导的并发/分段预算（可观测、便于核对）
+    concurrency: await concurrencyStatus(env) // 当前并发占用 + 排队长度
   };
 }
 

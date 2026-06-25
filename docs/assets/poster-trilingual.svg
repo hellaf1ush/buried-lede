@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 460" font-family="Inter,'Noto Sans SC',system-ui,sans-serif">
+  <defs>
+    <radialGradient id="g2" cx="15%" cy="0%" r="55%">
+      <stop offset="0" stop-color="#10b981" stop-opacity="0.16"/><stop offset="1" stop-color="#10b981" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid2" width="34" height="34" patternUnits="userSpaceOnUse">
+      <path d="M34 0H0V34" fill="none" stroke="#ffffff" stroke-opacity="0.025"/>
+    </pattern>
+  </defs>
+  <rect width="1200" height="460" fill="#0c0e11"/>
+  <rect width="1200" height="460" fill="url(#grid2)"/>
+  <rect width="1200" height="460" fill="url(#g2)"/>
+
+  <text x="60" y="62" font-family="Newsreader,'Noto Serif SC',Georgia,serif" font-size="34" font-weight="700" fill="#f1efe8">一套管线，多语字幕</text>
+  <text x="62" y="90" font-size="14.5" fill="#9aa1ab">中 · 英 · 韩 任意有字幕的视频都能抓 —— 自研 yt-dlp 服务出网，统一规范化为 segment + 纯文本</text>
+
+  <!-- three language cards -->
+  <g>
+    <!-- card template via repetition -->
+    <!-- 中文 -->
+    <rect x="60" y="118" width="346" height="210" rx="14" fill="#101317" stroke="rgba(255,255,255,0.08)"/>
+    <rect x="60" y="118" width="346" height="44" rx="14" fill="#171b21"/><rect x="60" y="146" width="346" height="16" fill="#171b21"/>
+    <text x="84" y="146" font-size="15" font-weight="700" fill="#f4f7f9">中文</text>
+    <text x="382" y="146" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="11" fill="#646b76">zh-Hans</text>
+    <rect x="84" y="182" width="120" height="26" rx="8" fill="rgba(61,220,151,0.1)" stroke="rgba(61,220,151,0.3)"/><text x="144" y="199" text-anchor="middle" font-size="11.5" fill="#3ddc97">原始字幕 ✓</text>
+    <rect x="212" y="182" width="92" height="26" rx="8" fill="rgba(255,255,255,0.035)" stroke="rgba(255,255,255,0.08)"/><text x="258" y="199" text-anchor="middle" font-size="11.5" fill="#9aa1ab">312 段</text>
+    <line x1="84" y1="226" x2="382" y2="226" stroke="rgba(255,255,255,0.06)"/>
+    <text x="84" y="256" font-family="Newsreader,'Noto Serif SC',Georgia,serif" font-size="13.5" fill="#bcc2cc">「人工智能正在重塑每一个</text>
+    <text x="84" y="278" font-family="Newsreader,'Noto Serif SC',Georgia,serif" font-size="13.5" fill="#bcc2cc">行业的成本结构与商业模式。」</text>
+    <text x="84" y="312" font-size="11.5" fill="#646b76">→ 生成简体中文深度长文</text>
+
+    <!-- English -->
+    <rect x="427" y="118" width="346" height="210" rx="14" fill="#101317" stroke="rgba(255,255,255,0.08)"/>
+    <rect x="427" y="118" width="346" height="44" rx="14" fill="#171b21"/><rect x="427" y="146" width="346" height="16" fill="#171b21"/>
+    <text x="451" y="146" font-size="15" font-weight="700" fill="#f4f7f9">English</text>
+    <text x="749" y="146" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="11" fill="#646b76">en</text>
+    <rect x="451" y="182" width="120" height="26" rx="8" fill="rgba(61,220,151,0.1)" stroke="rgba(61,220,151,0.3)"/><text x="511" y="199" text-anchor="middle" font-size="11.5" fill="#3ddc97">原始字幕 ✓</text>
+    <rect x="579" y="182" width="92" height="26" rx="8" fill="rgba(255,255,255,0.035)" stroke="rgba(255,255,255,0.08)"/><text x="625" y="199" text-anchor="middle" font-size="11.5" fill="#9aa1ab">306 段</text>
+    <line x1="451" y1="226" x2="749" y2="226" stroke="rgba(255,255,255,0.06)"/>
+    <text x="451" y="256" font-family="Newsreader,Georgia,serif" font-size="13.5" fill="#bcc2cc">"We're roughly three years</text>
+    <text x="451" y="278" font-family="Newsreader,Georgia,serif" font-size="13.5" fill="#bcc2cc">into an 80-year revolution."</text>
+    <text x="451" y="312" font-size="11.5" fill="#646b76">→ 可输出中文，或保留英文</text>
+
+    <!-- 한국어 -->
+    <rect x="794" y="118" width="346" height="210" rx="14" fill="#101317" stroke="rgba(255,255,255,0.08)"/>
+    <rect x="794" y="118" width="346" height="44" rx="14" fill="#171b21"/><rect x="794" y="146" width="346" height="16" fill="#171b21"/>
+    <text x="818" y="146" font-size="15" font-weight="700" fill="#f4f7f9">한국어</text>
+    <text x="1116" y="146" text-anchor="end" font-family="JetBrains Mono,monospace" font-size="11" fill="#646b76">ko</text>
+    <rect x="818" y="182" width="120" height="26" rx="8" fill="rgba(61,220,151,0.1)" stroke="rgba(61,220,151,0.3)"/><text x="878" y="199" text-anchor="middle" font-size="11.5" fill="#3ddc97">原始字幕 ✓</text>
+    <rect x="946" y="182" width="92" height="26" rx="8" fill="rgba(255,255,255,0.035)" stroke="rgba(255,255,255,0.08)"/><text x="992" y="199" text-anchor="middle" font-size="11.5" fill="#9aa1ab">288 段</text>
+    <line x1="818" y1="226" x2="1116" y2="226" stroke="rgba(255,255,255,0.06)"/>
+    <text x="818" y="256" font-family="Newsreader,'Noto Serif SC',serif" font-size="13.5" fill="#bcc2cc">"인공지능은 모든 산업의</text>
+    <text x="818" y="278" font-family="Newsreader,'Noto Serif SC',serif" font-size="13.5" fill="#bcc2cc">비용 구조를 바꾸고 있다."</text>
+    <text x="818" y="312" font-size="11.5" fill="#646b76">→ 韩语原文，按需译为中文</text>
+  </g>
+
+  <!-- footer: language selector + pipeline note -->
+  <rect x="60" y="356" width="300" height="40" rx="11" fill="rgba(255,255,255,0.035)" stroke="rgba(255,255,255,0.08)"/>
+  <text x="80" y="381" font-size="13" fill="#9aa1ab">字幕语言</text>
+  <rect x="150" y="364" width="92" height="24" rx="7" fill="rgba(61,220,151,0.12)" stroke="rgba(61,220,151,0.34)"/>
+  <text x="196" y="381" text-anchor="middle" font-size="11.5" font-weight="600" fill="#3ddc97">157 种可用</text>
+  <text x="392" y="381" font-size="13" fill="#646b76">输入链接即自动探测可用语言 · KV 缓存 7 天 · 统一成 segment（带时间戳）+ 纯文本喂给管线</text>
+</svg>

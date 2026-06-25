@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "preact/hooks";
-import type { ContentProfileView, ContentSourceAudit, FiveWOneH, NormalizedRequirementsView, Notify, SectionSummary } from "../types";
+import type { ContentProfileView, ContentSourceAudit, FiveWOneH, GenSpecView, NormalizedRequirementsView, Notify, SectionSummary } from "../types";
 import { formatMethod, formatTransport, routeTierLabel } from "../lib";
 import { Icon } from "../Icon";
 import { markdownToSafeHtml } from "../../utils/sanitize";
@@ -88,7 +88,23 @@ export function Studio({ markdown, status, jobId, working, notify, onNew }: { ma
   );
 }
 
-export function SideFiveW({ sections, summaries, fivewOpen, onToggle, live = false }: { sections: SectionSummary[]; summaries: Record<string, FiveWOneH>; fivewOpen: string | null; onToggle: (id: string) => void; live?: boolean }) {
+export function SideFiveW({
+  sections,
+  summaries,
+  summaryStatus = {},
+  fivewOpen,
+  onToggle,
+  onRetry,
+  live = false
+}: {
+  sections: SectionSummary[];
+  summaries: Record<string, FiveWOneH>;
+  summaryStatus?: Record<string, "loading" | "error">;
+  fivewOpen: string | null;
+  onToggle: (id: string, idx: number) => void;
+  onRetry?: (id: string) => void;
+  live?: boolean;
+}) {
   return (
     <div className="sideCard">
       <div className="sideHead">
@@ -107,11 +123,22 @@ export function SideFiveW({ sections, summaries, fivewOpen, onToggle, live = fal
             </div>
           ) : (
             <div className={fivewOpen === section.id ? "fwItem fwItemIn open" : "fwItem fwItemIn"} key={section.id}>
-              <button className="fwBtn" type="button" onClick={() => onToggle(section.id)}>
+              <button className="fwBtn" type="button" onClick={() => onToggle(section.id, section.idx)}>
                 <span>{section.title}</span>
                 <Icon name={fivewOpen === section.id ? "chevron" : "chevronR"} />
               </button>
-              {fivewOpen === section.id && summaries[section.id] && <SummaryGrid summary={summaries[section.id]} />}
+              {fivewOpen === section.id &&
+                (summaries[section.id] ? (
+                  <SummaryGrid summary={summaries[section.id]} />
+                ) : summaryStatus[section.id] === "error" ? (
+                  // 不再静默空白：失败可见、可一键重试（多为接口限流，重试通常即成）。
+                  <div className="fwState fwErr">
+                    <span>5W1H 生成失败（多为接口限流）</span>
+                    <button type="button" onClick={() => onRetry?.(section.id)}>重试</button>
+                  </div>
+                ) : (
+                  <div className="fwState"><span className="loadSpinner" /> 正在生成 5W1H…</div>
+                ))}
             </div>
           )
         )
@@ -178,7 +205,7 @@ export function SideAudit({ source }: { source: ContentSourceAudit | null }) {
   );
 }
 
-export function SideUnderstanding({ requirements, profile, transcriptTokens }: { requirements: NormalizedRequirementsView | null; profile: ContentProfileView | null; transcriptTokens: number | null }) {
+export function SideUnderstanding({ requirements, profile, genSpec, transcriptTokens }: { requirements: NormalizedRequirementsView | null; profile: ContentProfileView | null; genSpec: GenSpecView | null; transcriptTokens: number | null }) {
   const riskLabel = requirements ? { low: "正常", medium: "可疑", high: "高风险已隔离" }[requirements.riskLevel] : "";
   const typeLabel: Record<string, string> = { interview: "访谈", panel: "多人讨论", monologue: "独白", lecture: "讲座", other: "其他" };
   return (
@@ -194,6 +221,17 @@ export function SideUnderstanding({ requirements, profile, transcriptTokens }: {
           {requirements.rejectedRequests.length > 0 && (
             <div className="dRow"><Icon name="sequence" /><span className="k">已隔离指令</span><span className="v">{requirements.rejectedRequests.length}</span></div>
           )}
+        </>
+      )}
+      {/* 题目「提升要求 1」：把自由文本要求蒸馏成四类约束并注入生成——这里透明回显。 */}
+      {genSpec && (
+        <>
+          <div className="specSep">已解析的四类约束（注入生成）</div>
+          <div className="dRow"><Icon name="spark" /><span className="k">任务类型</span><span className="v">{genSpec.taskType}</span></div>
+          <div className="dRow"><Icon name="doc" /><span className="k">输出风格</span><span className="v">{genSpec.style}</span></div>
+          <div className="dRow"><Icon name="caption" /><span className="k">目标受众</span><span className="v">{genSpec.audience}</span></div>
+          <div className="dRow"><Icon name="sequence" /><span className="k">约束条件</span><span className="v">{[genSpec.avoid.join("、"), `篇幅 ${genSpec.lengthHint}`].filter(Boolean).join(" · ") || "无"}</span></div>
+          {genSpec.focusPoints.length > 0 && <div className="dRow"><Icon name="sequence" /><span className="k">侧重</span><span className="v">{genSpec.focusPoints.join("、")}</span></div>}
         </>
       )}
       {profile && (

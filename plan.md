@@ -77,7 +77,7 @@
 把能力分三层表达，让架构判断清晰可见：
 
 1. **必须交付层**：Worker 部署、字幕、Gemini 流式、HTML 渲染、5W1H 服务端上下文。
-2. **高质量作业层**（本项目重心）：长文受控管线、内容画像、章节对齐版式、双 provider 无损切换、多层背压与韧性、防滥用纵深、可证伪 eval、断点恢复、来源审计。
+2. **高质量作业层**（本项目重心）：长文受控管线、内容画像、章节对齐版式、双 provider 无损切换、多层背压与韧性、防滥用纵深、可证伪 eval、断点恢复与**章节级续传**、来源审计。
 3. **商业化扩展层**：异步队列、按 job 的 Durable Object 会话与 cursor replay、R2 长期归档、多区域抓取集群、用户配额计费等——在 §9 给出清晰路径，**第一版不堆砌**，符合 YAGNI。
 
 > **关键判断**：主文章生成是用户正在盯着看的交互流，把它排进后台队列会破坏「生成一点看一点」。所以「任务调度」不是不做，而是放在**正确的位置**——主链路同步流式，旁路（缓存预热、归档、评估）才异步。
@@ -122,6 +122,7 @@ flowchart TB
   UI -->|"POST /api/generate"| R
   UI -->|"POST /api/sections/:id/5w1h<br/>(仅 jobId+sectionId)"| R
   UI -->|"GET /api/jobs/:id/snapshot"| R
+  UI -->|"POST /api/jobs/:id/resume<br/>(章节级续传)"| R
   R --> GATE --> TS
   TS --> HK
   TS --> PROF --> PIPE --> LLM
@@ -159,11 +160,11 @@ flowchart TB
 **运行时背压分层**（请求自上而下逐层收口，详见 §7.1）：
 
 ```
-L1 IP/UA 限流（KV）            → 每标识每小时 generate 20 / summary 60
+L1 IP/UA 限流（KV）            → 每标识每小时 generate 40 / summary 120
 L2 Turnstile 人机验证          → 配置 secret 才强制；挡脚本刷量
 L3 每日生成预算（KV）           → 按 provider 按 UTC 日封顶（gemini 200 / deepseek 500）
-L4 全局并发闸（Durable Object） → 全站同时生成 ≤ 8（原子计数 + 槽位 TTL）
-L5 LLM 调用并发闸（isolate 信号量）→ 单 isolate 在途 LLM 调用 ≤ 6
+L4 全局并发（Durable Object）   → 全站同时生成 ≤ 8；满则排队给位次+ETA（原子计数 + 心跳 TTL）
+L5 LLM 调用并发闸（自适应）     → 由 capacity 推导、受 6 连接硬限约束
 L6 provider 退避重试 + key 池冷却 + 跨 provider 互备
 ```
 
@@ -185,36 +186,59 @@ sequenceDiagram
   participant S as D1/KV
 
   B->>W: POST /api/generate {url, 要求, mode, tone, lang, turnstile}
-  W->>G: 限流 → Turnstile → 每日预算 → 申请并发槽位(DO)
-  G-->>B: 超限则 429/503（带繁忙提示），不进生成
+  W->>G: 流前闸：限流 → Turnstile → 每日预算（超限 429/403，不进生成）
   W-->>B: 打开 ReadableStream（NDJSON）
+  W->>G: 申请并发槽位(DO)：未满立即放行；满则入队
+  G-->>B: event: queue（位次 + ETA，空出名额自动继续）
   W->>T: resolveTranscript(url, mode)  ［fixture / 外置服务 / KV 缓存］
   T-->>W: segments + 纯文本 + sourceAudit
-  Note over W: 字幕失败且 provider=gemini → 可降级到 Gemini 视频理解（标注非原始字幕）
+  Note over W: 字幕失败且 provider=gemini → 降级到 Gemini 视频理解（标注非原始字幕）
   W->>P: profileContent（对话/报告 + 说话人门控）
-  W->>S: createJob（D1）
+  W->>S: createJob + saveJobMeta（字幕原文 + 视频信息）
   W-->>B: event: job / requirements / status(来源审计+画像+token估算)
   W->>P: runArticlePipeline（按长度/章节分流）
   loop 逐段流式
     P->>L: streamText / generateJson（经并发闸 + 互备）
     L-->>P: token…
     P-->>B: event: stage / delta(token) / checkpoint
-    W->>S: 每 ~2500 字存 partial（KV）→ 断点恢复
+    W->>S: 每 ~2500 字存 partial(KV) + 续期并发槽位（心跳）
   end
   W->>S: parseSections + saveSections(D1) + saveFinal(KV) + saveSpeaker
   W-->>B: event: sections（稳定 sectionId）
   W->>L: judgeArticle（四维自检，失败不阻塞）
   W-->>B: event: score / done(degraded?, articleTitle)
-  W->>G: 释放并发槽位
+  W->>L: 预生成全部章节 5W1H（同 provider · 有界并发）
+  W-->>B: event: summary ×N（点击即显）
+  W->>G: 释放并发槽位（让队首晋升）
 ```
 
-**NDJSON 事件协议**（[src/schemas/stream-event.ts](src/schemas/stream-event.ts)）：每条 `{ jobId, seq, type, payload }`，类型为 `job · status · requirements · stage · delta · checkpoint · sections · score · done · error`。`delta`（逐 token）**只推流不落库**（否则每个 token 阻塞在一次 D1 写入上，流式会一字一顿）；其余事件落 D1 `events` 表，用于快照与回放。
+**NDJSON 事件协议**（[src/schemas/stream-event.ts](src/schemas/stream-event.ts)）：每条 `{ jobId, seq, type, payload }`，类型为 `job · status · requirements · stage · delta · checkpoint · queue · sections · summary · score · done · error`。`delta`（逐 token）**只推流不落库**（否则每个 token 阻塞在一次 D1 写入上，流式会一字一顿）；其余事件落 D1 `events` 表，用于快照与回放。
 
-### 5.2 断点恢复：`GET /api/jobs/:jobId/snapshot`
+### 5.2 展示恢复：`GET /api/jobs/:jobId/snapshot`
 
-前端把 `jobId / lastSeq / partialMarkdown` 落 localStorage；刷新或断网后调用快照接口，服务端从 KV 取 final 或 partial 正文 + D1 取 sections + `MAX(seq)`，返回 `{ markdown, sections, lastSeq, recoverable }`，恢复已生成内容与目录。MVP 不强保证原 Gemini 流续跑，但**已落盘内容可恢复、可复制、可重试**（商业化升级见 §9）。
+前端把 `jobId / lastSeq / partialMarkdown` 落 localStorage；刷新或断网后调用快照接口，服务端从 KV 取 final 或 partial 正文 + D1 取 sections + `MAX(seq)`，返回 `{ markdown, sections, lastSeq, recoverable }`，**把已生成内容与目录恢复出来用于展示/复制**（只读，不继续生成；要继续生成见 §5.3）。
 
-### 5.3 章节总结：`POST /api/sections/:sectionId/5w1h`
+### 5.3 章节级续传：`POST /api/jobs/:jobId/resume`
+
+某章因限流/网络失败（降级标记）或整条流中断后，**从失败章节接着跑，而不是从头重来**——保住用户已经等掉的时间。
+
+实现关键是一份**可持久化的生成计划** `ResumePlan`（[pipeline.ts](src/services/llm/pipeline.ts) · KV `article:{jobId}:resume` · 24h）：规划阶段（Distill→Plan / 章节规划）后固化「标题 + 每章 heading/版式 + 输入切片」，逐章生成时把每章 `body/status/bodyTail` 写回。**fresh 生成与 resume 共用同一个 `writeFromPlan`**——`done` 章节直接回放（**零 LLM 调用**），`pending/failed` 章节才（重新）生成：
+
+```mermaid
+flowchart LR
+  FAIL["某章降级 / 流中断"] --> BTN["前端「续写失败章节」"]
+  BTN --> RES["POST /jobs/:id/resume"]
+  RES --> LD["加载 ResumePlan（KV）"]
+  LD --> WFP["writeFromPlan（fresh/resume 共用）"]
+  WFP --> DONE["done 章节 → 即时回放（不调 LLM）"]
+  WFP --> REDO["pending/failed 章节 → 续跑"]
+  REDO --> FIN["重解析章节 + saveFinal + 自检 → done"]
+  DONE --> FIN
+```
+
+要点：① **不重抓字幕、不重跑 Distill/Map/Refine/Plan**——最贵的上游只跑一次，resume 只为未完成章节付费；② **两条路径都覆盖**（章节对齐按时间戳切片、通用路径按 outline 小节）；③ 续传走完整准入（限流 + 每日预算 + 并发闸），但**免 Turnstile**（只能续传已存在的合法 job，滥用面有限，强行再验证会破坏「点一下接着跑」）；④ 单次生成 / mock / 短文不产生 `ResumePlan`，resume 返回 `not_resumable`（它们很便宜，直接重生成即可）。
+
+### 5.4 章节总结：`POST /api/sections/:sectionId/5w1h`
 
 见 §6.4——前端只发 `{ jobId }`，服务端读回上下文生成固定结构 JSON。
 
@@ -226,16 +250,20 @@ sequenceDiagram
 
 ### 6.1 字幕获取与处理
 
-**真实问题（逐一验证后的结论）**：
+**真实问题（逐一验证后的结论）**——分两类。第一类是 **Cloudflare Worker 边缘运行时（workerd）的硬限制，常规大型分布式后端根本不会遇到**：
 
-- Cloudflare Worker 的 `fetch` 不支持配置代理；workerd 运行时**无法稳定经认证代理出网**（`startTls` / Browser Rendering 生产都挂）。
-- Worker 出口 IP 常被 YouTube 风控/验证码拦（"Sign in to confirm you're not a bot"）。
-- 把抓取放回国内服务器时，直连与明文代理都被 **GFW** 封死。
-- YouTube 2026 对字幕强制 **PO token + bot 校验**：手写 timedtext 返回空、`youtubei.js` 跨版本 400。
+- **`fetch` 不支持配置代理**：Worker 只能裸 `fetch`，无法指定出站代理；而稳定抓 YouTube 必须挂干净代理。
+- **`startTls()` / Browser Rendering 生产不稳**：想用 TCP socket 手写「CONNECT 代理 + TLS」绕过上一条也不行——workerd 的 `startTls` 在生产不可靠 → 在 Worker 里**无法稳定经认证代理出网**。
+- **无长跑进程 / 无法装二进制**：yt-dlp（standalone）+ deno（解 nsig / PO token）需要能装可执行文件、能拉子进程的环境，Worker 没有。
 
-→ **结论：在 Worker 里直接抓 YouTube 不可靠。** 唯一稳定跑通的组合是 `yt-dlp`(standalone) + `deno`(解 nsig/PO token) + **干净 ISP 代理**。
+第二类是 **YouTube 自身的抓取门槛（与运行时无关，任何后端都要处理）**：
 
-**架构取舍**：把「重」的抽取下沉到一台**自研 yt-dlp 服务**（[transcript-service/](transcript-service/)），由它在能正常出网 + 挂代理的环境里完成字幕/元数据抓取，Worker 只消费规范化后的结果。这是对「CF Worker fetch 无代理 + 出口风控 + GFW」三重现实的工程判断，**不是架构能力不足**。
+- Worker 出口 / 数据中心 IP 常被风控拦（"Sign in to confirm you're not a bot"）；出站受限的网络里直连 / 明文代理还会被 **GFW** RST。
+- 字幕强制 **PO token + bot 校验**：手写 timedtext 返回空、`youtubei.js` 跨版本 400。
+
+→ **结论：在 Worker 里直接抓 YouTube 不可靠。** 唯一稳定跑通的组合是 `yt-dlp`(standalone) + `deno`(解 nsig/PO token) + **干净 ISP / 住宅代理**，且必须跑在一台能正常出网、可挂代理、可装二进制的常规服务器上。
+
+**架构取舍**：把「重」的抽取下沉到一台**自研后端服务**（[transcript-service/](transcript-service/)），在能正常出网 + 挂代理的环境完成字幕/元数据抓取，Worker 只消费规范化结果。关键认识：上面**第一类全是「边缘运行时短板」**——常规分布式后端（VM/容器里跑 Node/Go）有完整 socket / TLS / 进程控制，这段逻辑会直接内嵌、根本不必拆；这里拆成独立服务，正是把 Worker 运行时的短板隔离在外、让题目要求的「部署在 Cloudflare Worker」主体保持轻量，**是工程判断而非架构能力不足**。
 
 **三种来源 + 一条降级**（[src/services/transcript/orchestrator.ts](src/services/transcript/orchestrator.ts)）：
 
@@ -341,22 +369,57 @@ Spec 随后注入 Plan 与每段 Write，体现风格/受众/侧重并规避 avo
 
 两个实测打磨的细节：
 
-- **输出语言保真**（[prompts.ts `languageDirective`](src/services/llm/prompts.ts)）：中文叙述钉死**简体**（DeepSeek 写中国/港台内容会漂繁体），但**直接引用的原话、专有名词、刻意对照保留的术语**按原语种字形照抄（对所有语言对称）。语言优先级：用户在要求里**显式指定** > 界面选择器 > 默认中文（白名单校验，防 `lang` 字段成为注入向量）。
+- **输出语言保真**（[prompts.ts `languageDirective`](src/services/llm/prompts.ts)）：中文叙述固定为**简体**（DeepSeek 写中国/港台内容倾向输出繁体），但**直接引用的原话、专有名词、刻意对照保留的术语**按原语种字形照抄（对所有语言对称）。语言优先级：用户在要求里**显式指定** > 界面选择器 > 默认中文（白名单校验，防 `lang` 字段成为注入向量）。
 - **蒸馏平衡**：默认「提炼不复述」，但**提炼 ≠ 电报式压缩**——要完整自然的句子、专名全称，纠正过度压缩出的「电报体」。
 
 ### 6.4 章节级 5W1H 总结
 
-**为什么解析章节**：不是为了美化，而是为了建立确定性的 `sectionId → 章节正文/上下文` 映射。用户点 `[5W1H]` 时前端**只能提交 `jobId + sectionId`**，服务端必须知道这个 section 对应哪段正文，才能满足题目「不得由前端重新提交整篇文章」。
+解析章节不是为了美化，而是为建立确定性的 `sectionId → 章节正文/上下文` 映射——只有这样，前端点 `[5W1H]` 时才能**仅凭 `jobId + sectionId`** 让服务端找回对应正文，落实题目「不得由前端重新提交整篇文章」。
 
-**确定性章节解析**（[src/services/section-parser.ts](src/services/section-parser.ts)）：生成完成后服务端解析 Markdown 的 `##` 标题切分章节，生成**稳定 `sectionId`** ＝ `sec_{idx}_{FNV1a(title) 前 8 位 hex}`——由服务端而非 LLM 负责稳定 ID（LLM 不能保证稳定锚点）。无 `##` 时回退单章 `fallback_split`。`sections` 落 D1（id / job_id / idx / title / level / markdown / offset / section_source）。
+#### ① sectionId：服务端生成，稳定且防撞
 
-**强约束接口**（[src/routes/summarize.ts](src/routes/summarize.ts)）：
+生成完成后解析正文 `##` 标题切分章节（[section-parser.ts](src/services/section-parser.ts)），每节生成 `sectionId = sec_{index}_{FNV1a(title) 取 8 位 hex}`（如 `sec_0_a1b2c3d4`；无 `##` 时回退单章 `fallback_split`）。**由服务端而非 LLM 负责**——LLM 给不出稳定锚点。两段各司其职，这也回答了「同名标题会不会撞」：
+
+| 片段 | 作用 | 同名标题时 |
+|---|---|---|
+| `index`（章节序号 0,1,2…） | **保唯一** | 两个同名章得 `sec_0_…` 与 `sec_3_…`，哈希相同也不串 |
+| `FNV1a(title)` 哈希 | **保稳定** | 同一篇里同位置标题，重生成/续传时得同一 ID → 5W1H 缓存命中、续传锚点不漂 |
+
+`sections` 落 D1（`id / job_id / idx / title / level / markdown / offset / section_source`），成为后续取上下文的边界。
+
+#### ② 端到端流程：跟随报告预生成，点击即显
+
+```mermaid
+flowchart TB
+  subgraph GEN["报告 done 之后（服务端，同一 provider）"]
+    PS["parseSections：扫 ## 标题"] --> SID["sectionId = sec_index_hash"]
+    SID --> SV["saveSections → D1"]
+    SV --> PRE["有界并发池预生成全部章节 5W1H<br/>（避免一次性并发 N 章拉高内存）"]
+    PRE --> SUM["saveSummary → D1 summaries<br/>+ 随 summary 事件边生边推前端"]
+  end
+  subgraph CLK["用户点 [5W1H] / 历史回看"]
+    REQ["POST /sections/:id/5w1h（仅 jobId+sectionId）"] --> GUARD{"带全文字段?"}
+    GUARD -->|是| R400["400 拒绝"]
+    GUARD -->|否| CTX["getSummaryContext：<br/>D1 取本节正文 + KV 取整篇 + KV 取具名说话人"]
+    CTX --> HIT{"summaries 已有?"}
+    HIT -->|"是（预生成命中）"| SHOW["即时渲染 Who/What/When/Where/Why/How"]
+    HIT -->|"否（兜底）"| LLM["LLM：Gemini responseSchema 固定字段与顺序"]
+    LLM --> SHOW
+  end
+  SUM -. 已落库 .-> HIT
+```
+
+#### ③ 协议层强约束（[summarize.ts](src/routes/summarize.ts)）
 
 ```http
 POST /api/sections/:sectionId/5w1h     body: {"jobId":"job_..."}
 ```
 
-若请求体携带 `article` / `articleMarkdown` / `fullArticle` / `markdown` / `transcript` / `content` / `sectionMarkdown` 任一全文字段，接口直接 **400**——从协议层强制满足题目要求。服务端从 **D1 取 section 正文 + KV 取本次整篇文章 + KV 取具名说话人**（[context-store.ts `getSummaryContext`](src/services/context-store.ts)），调用 LLM 生成固定结构 `{who, what, when, where, why, how}`（Gemini `responseSchema` 强约束字段与顺序），结果**缓存进 D1 `summaries`**（同 section 二次点击直接命中）。前端按固定格式渲染。
+请求体若携带 `article` / `articleMarkdown` / `fullArticle` / `markdown` / `transcript` / `content` / `sectionMarkdown` **任一全文字段，直接 400**——从协议层强制满足题目要求。整篇文章 + 当前章节上下文一律由 [`getSummaryContext`](src/services/context-store.ts) 从 D1/KV 取回。
+
+#### ④ 预生成 vs 点击
+
+`done` 后服务端立即用**同一 provider** 预生成**全部章节** 5W1H 落 D1，并随 `summary` 事件边生边推；快照/历史/控制台加载时一并带出 → **点击即时展示**。上面的 on-click 接口降为**按需兜底**（预生成失败或历史回看时重试），协议约束不变。**Who 安全门控**：仅单嘉宾访谈且高置信才落具名说话人，否则不臆造「谁说的」（见 §7.2）。
 
 **Who 安全门控**：只有内容画像判定为**单嘉宾访谈且高置信**时，才把具名说话人写进 KV 供 Who 使用；否则 Who 填「本节主要主体/参与者」，**不臆造「谁说的」**（详见 §7.2）。
 
@@ -366,27 +429,94 @@ POST /api/sections/:sectionId/5w1h     body: {"jobId":"job_..."}
 
 ### 7.1 并发、背压与韧性
 
-公开页面 + 免费额度 provider + 单机自研服务，必须假设「会被并发洪峰打」。用**六层背压**逐层收口，而非单点依赖队列：
+公开页面 + 免费额度 provider + 单机自研服务，且跑在 **Cloudflare Free Worker**（每 isolate **128MB 内存是不可调的硬上限、且并发请求共享**）——必须同时假设「会遭遇并发洪峰」和「单次执行的资源有限」。原则：**先用实测认清资源天花板，再分层收口；不单点依赖队列，也不依赖主观臆断调参。**
+
+#### 资源天花板：内存才是真瓶颈（实测归因，不是猜）
+
+线上出现过「长视频生成到一半静默中断、不报错」。用 Cloudflare 官方 `workersInvocationsAdaptive`（GraphQL Analytics）**实测**归因：失败状态是 **`exceededResources`**，但 **CPU p99 仅 1.2s**（远不到上限）、却在 wall-clock 高位被杀 → 是**内存超限**，不是 CPU、不是超时；且账号是 **Free 计划**（设 `[limits] cpu_ms` 会被拒），**128MB 不可调、跨并发请求共享**，外部子请求 50/次。
+
+根因定位到两处**可定点修的泄漏/放大**，而非「长文必然耗尽内存」：
+
+1. **流 reader 泄漏**（[gemini.ts](src/services/llm/gemini.ts) / [deepseek.ts](src/services/llm/deepseek.ts)）：单章超 `CHAPTER_BODY_HARD_CAP` 时 `break` 跳出 SSE 解析，旧代码**未 `cancel()` 底层 reader** → 每章漏 ~50KB 缓冲，并发叠加撞 128MB。修复：流式解析包 `try/finally{ reader.cancel() }`。
+2. **ResumePlan O(N²) 序列化**（[pipeline.ts](src/services/llm/pipeline.ts) `writeFromPlan`）：每章都把含**全部章节 body + 16KB 字幕切片**的整盘计划序列化落库 → GC churn。修复：落库**节流到每 4 章**。
+
+两者把单请求内存峰值降 **2–3×**，共享 128MB 在并发下安全得多。**刻意没有立刻上「分段执行」大改**：先定点修根因 + 开 `[observability]` 观测 `exceededResources` 是否趋零，**数据驱动决定是否还需要分段**——避免「猜要分段就大改」。
+
+#### 自适应调度：参数不写死，按环境探测推导
+
+并发/分段不写死成魔法数字，由 [capacity.ts `probeCapacity`](src/services/capacity.ts) 按 **`navigator.hardwareConcurrency`（CF 上探测为 1）+ env 覆盖**推导，并受 **6 连接硬限**约束（LLM 是 I/O 密集，并发主要受连接数而非核数限制，默认 4）。同一份代码换到多核机器自动放大、CF 上稳在 I/O 安全值，**无需手改参数**；`/api/admin/system` 回显推导出的 `capacity` 与实时 `concurrency` 可核对。
+
+#### 六层背压（饱和才排队，不破坏流式）
 
 ```mermaid
 flowchart TB
-  REQ["并发请求"] --> L1["L1 IP/UA 限流（KV）<br/>generate 20/h · summary 60/h"]
+  REQ["并发请求"] --> L1["L1 IP/UA 限流（KV）<br/>generate 40/h · summary 120/h"]
   L1 --> L2["L2 Turnstile 人机验证<br/>（配置 secret 才强制）"]
   L2 --> L3["L3 每日生成预算（KV，按 provider/UTC 日）<br/>gemini 200 · deepseek 500"]
-  L3 --> L4["L4 全局并发闸（Durable Object）<br/>同时生成 ≤ 8 · 槽位 TTL 6min · fail-open"]
-  L4 --> L5["L5 LLM 调用并发闸（isolate 信号量）<br/>在途 LLM 调用 ≤ 6"]
+  L3 --> L4["L4 全局并发（Durable Object）<br/>≤ 8 · 满则排队给位次+ETA · 心跳 TTL"]
+  L4 --> L5["L5 LLM 调用并发闸（自适应，受 6 连接硬限）"]
   L5 --> L6["L6 provider 退避重试 + key 池冷却 + 跨 provider 互备"]
   L6 --> OK["稳定生成"]
 ```
 
-**为什么需要 L4 和 L5 两层**：单篇生成内部 `mapPool(5)` 已有 5 路并发；多篇生成叠加可达数十路，会打爆单 key 速率（429）→ 章节流静默失败。**L4 Durable Object**（[src/services/concurrency.ts](src/services/concurrency.ts)）用固定名 `idFromName("global")` 的单实例做**原子全局计数**（KV 非原子、有写热点，不适合计数器），限同时生成数 ≤ 8，槽位带 6min TTL 防生成中断导致计数泄漏，DO 不可用时 **fail-open** 不阻断生成。**L5 isolate 信号量**（[src/services/llm/index.ts](src/services/llm/index.ts)）把**所有 provider 调用**收口到一个闸（在途 ≤ 6），无论多少生成/分片并行，实际在途调用都被钳住——杜绝并发雪崩；阶段顺序 await、无嵌套获取，不会死锁。
+**L4＝饱和才排队，而非硬拒**（[concurrency.ts](src/services/concurrency.ts)）：单实例 DO（`idFromName("global")`）做原子全局计数 + **FIFO 队列**（KV 非原子、不适合计数器）。准入逻辑：
 
-**provider 级韧性**（开发中真实踩到的坑）：
+```mermaid
+sequenceDiagram
+  autonumber
+  participant R as 新请求（流内）
+  participant DO as 并发限制 DO
+  R->>DO: acquire
+  alt 在途未达上限 8
+    DO-->>R: 立即放行 + slotId（普通请求走这条，不排队）
+  else 已满（队列上限 20）
+    DO-->>R: 入队 → 位次 + ETA（前端 queue 事件，ETA 按占用时长 EMA 自校准）
+    loop 每 ~2.5s
+      R->>DO: poll(ticket)
+      DO-->>R: 仍排队 → 刷新位次/ETA
+    end
+    DO-->>R: 队首 + 有空位 → 晋升 + slotId
+  end
+```
+
+**槽位生命周期**（防止「占着不放」拖垮容量）：
+
+- **正常完成** → `finally` 释放，让队首晋升；
+- **客户端断开** → `cancel()` 即时释放；
+- **worker 被强制终止** → 心跳停止 → **150s 短 TTL** 兜底回收。活着的生成每个 checkpoint 续期、不会中途过期；未释放的槽位最多 150s 自动让出——抵御「建连后持有不放」式滥用。
+
+**为何不按 IP 的日预算限制**：会误限「单 IP 高频合法访问」（如评审者反复测试），又挡不住「不同 IP」分布式滥用。防护交给 **队列（不崩）+ 全局日预算（封成本）+ Turnstile（挡机器人）**。
+
+**L5 全局 LLM 闸**（[src/services/llm/index.ts](src/services/llm/index.ts)）：把所有 provider 调用收口到一个**自适应**信号量，无论多少生成/分片并行，在途调用都被约束——杜绝并发雪崩；阶段顺序 await、无嵌套获取，不死锁。
+
+**provider 级韧性**（开发中实际遇到的工程问题）：
 
 - **DeepSeek 流式中途 stall**：`reader.read()` 会无限挂起 → 加 **25s 静默超时**（[deepseek.ts `readWithTimeout`](src/services/llm/deepseek.ts)），超时 abort 抛错；外加 429/5xx **退避重试**（1.2s/2.4s ×3）。
 - **Gemini key 池**（[src/services/gemini-key-pool.ts](src/services/gemini-key-pool.ts)）：`GEMINI_API_KEYS` 是 JSON 数组，按分钟轮转选 key；遇 429/503/5xx 把该 key 标记 **10min 冷却**（KV 存指纹非明文）并切下一个；全部冷却才抛 429。
 - **跨 provider 互备**：provider=gemini 且配额耗尽（429）、且**尚未吐出任何内容**时，静默切到 DeepSeek（已吐出内容则不切，不污染半篇文章）。
-- **降级感知，不静默吐空**：章节生成两次都失败 → 写入**可见降级标记**（`> ⚠️ 本节因…未能生成`）而非空白，`done` 事件带 `degraded` + `failedSections`，前端提示可重试。
+- **静默中断兜底**：流关闭却没收到 `done`/`error`（worker 被运行时中断、`catch` 没机会跑）→ 前端**不再停滞空转**，判定为中断、标 `partial` 并给「续写」出口（断点已落库，见 §5.3）。
+- **慢则换 provider，避免用户长时间等待**：检测到 Gemini 久未完成（多半正被限流）→ 主动给「**一键切 DeepSeek 重写**」（`POST /api/jobs/:id/rerun`）：复用已抓字幕 + 已蒸馏 Spec + 大纲/切片（最贵的上游全不重跑），只用新 provider 重写每章——显著快于从头重跑。
+- **降级感知，不静默吐空**：章节生成两次都失败 → 写入**可见降级标记**（`> ⚠️ 本节因…未能生成`）而非空白，`done` 事件带 `degraded` + `failedSections`，前端弹出**「续写失败章节」**，可只补这一节、复用其余已生成内容（见 §5.3），不从头重跑。
+
+#### 免费层 Gemini 限流的缓解（刻意取舍：稳定 > 速度）
+
+> **备注**：单篇生成要在十几秒内连打十余次 Gemini（画像 + 蒸馏 + 章节规划 + 每章 + 自检）。免费 AI Studio 账号按 key 限 RPM（每分钟请求数），突发极易触发 429。我们的原则是 **「优先稳定产出，而非以速度换取限流后的整篇重试」**，为此做了三件事，并在 UI 用醒目说明告诉用户「慢是刻意降并发、不是性能问题」：
+
+1. **多模型池择优**（[gemini-key-pool.ts](src/services/gemini-key-pool.ts)）：免费层**每个模型有独立 RPM 配额**（如 2.5-flash 限 5、2.5-flash-lite 限 10…），只用一个就是浪费其余配额。按「效果好→快」优先级遍历模型（默认 `2.5-flash → 2.5-flash-lite → 2.0-flash → 2.0-flash-lite`，可用 `GEMINI_MODELS` 覆盖），某模型 429 就**冷却它 60s、自动降到下一个**——聚合可用 RPM 远高于单模型。
+2. **多 key 轮转**：`GEMINI_API_KEYS` / `DEEPSEEK_API_KEYS` 均为 JSON 数组，**每次调用前移一位**选 key（不是按分钟，否则一分钟内只打一个 key）→ N 个 key ≈ 聚合 RPM ×N。401/403（死 key）自动冷却换 key，一个坏 key 不拖累其它调用。
+3. **降并发 = 排队削峰**：全局在途 LLM 闸 + map 片并发由 `capacity` **自适应推导**（CF 上默认 4，受 6 连接硬限约束，`LLM_MAX_INFLIGHT`/`MAP_CONCURRENCY` 可覆盖），把瞬时集中的十余次调用分散到时间轴排队，而非以瞬时洪峰压垮单 key。
+4. **跨 provider 互备**：所有 Gemini 模型/key 都打满后，单次调用自动切 DeepSeek（额度充足），用户最终拿到完整文章——限流对结果不可见。
+
+> 实测：单 key、2.5-flash 仅 5 RPM 下，跑完整管线（~14 次调用）**零失败章节**——靠的就是「模型池降级 + 排队 + 互备」三层叠加。
+
+**商业环境怎么做得更好**（这套是免费 demo 下的克制方案，规模化时应升级为）：
+
+- **升付费层 / 专用配额**：付费 Gemini（或 Vertex AI）RPM 数量级更高，多数限流问题直接消失；按租户分配配额。
+- **全局令牌桶限速**：用 **Durable Object** 维护每 provider/每 key 的原子令牌桶（按真实 RPM/TPM 主动节流），跨 isolate、跨 colo 一致，而非当前的「每 isolate 并发闸 + 退避」近似。
+- **请求合并 / 缓存**：同视频 + 同 Spec 的成稿与中间结果（蒸馏、要点、章节规划）缓存复用，直接消除重复调用。
+- **离线批处理**：非交互的批量生成走 **Queues + 后台 consumer**，配置并发与重试，与在线流式链路隔离，避免互相抢配额。
+- **provider 路由**：按成本/延迟/配额动态选 provider 与模型档位（贵模型只用于难内容），把廉价模型用在大多数章节。
+- **可观测驱动调参**：把每次调用的 429/延迟/token 用量上报，用真实数据校准并发与限速，而非主观臆断。
 
 ### 7.2 内容画像与排版决策
 
@@ -403,7 +533,7 @@ flowchart TB
   G2 -->|否| ROLE["仅用角色：主持人 / 嘉宾"]
 ```
 
-**关键取舍——砍掉说话人音色识别**：题目示例靠音色/视觉区分说话人，但**纯字幕无法可靠区分**。评估后认为强行区分易引入臆造，主动放弃，改为「主持人 / 嘉宾名」的安全归属，并且**只有单嘉宾高置信才具名**。宁可信息略少，不可错误归属——置信度不足即安全回退报告体。画像结果（contentType / format / guestName / reason）在 UI 透明展示。
+**关键取舍——移除说话人音色识别**：题目示例靠音色/视觉区分说话人，但**纯字幕无法可靠区分**。评估后认为强行区分易引入臆造，主动放弃，改为「主持人 / 嘉宾名」的安全归属，并且**只有单嘉宾高置信才具名**。信息略少可接受，错误归属不可接受——置信度不足即安全回退报告体。画像结果（contentType / format / guestName / reason）在 UI 透明展示。
 
 ### 7.3 安全与防滥用
 
@@ -413,29 +543,33 @@ flowchart TB
 - **确定性硬钳**（绕不过 prompt，[pipeline.ts](src/services/llm/pipeline.ts)）：章节数 ≤ 12、单节字数 [80, 800]、单章正文 ≤ 3500 字符、整篇 ≤ ~2500 字——防「生成 1 万章节」「每段 200 万字」类结构/长度炸弹，**无视任何更长要求**。
 - **资源滥用**：Turnstile 人机验证 + IP/UA 限流 + 每日生成预算上限（§7.1 的 L1–L4）。Gemini key 只在 Worker secret，永不下发前端。
 - **渲染安全**（[src/utils/sanitize.ts](src/utils/sanitize.ts)）：Markdown **先 `escapeHtml` 再放进自生成的结构标签**，只放行极小安全标签集（`h1–h4 / ul,ol,li / table / blockquote / strong,em,code`），无 `<script>`/`<a>`/属性注入面。
-- **管理接口**：`/api/admin/*` 用 `ADMIN_TOKEN`（Bearer）保护；错误响应不暴露 secret / 代理凭证 / 完整堆栈。
+- **管理接口与凭证**：`/api/admin/*` 用 `ADMIN_TOKEN`（Bearer）保护，token 比较走**常量时间**（[utils/auth.ts](src/utils/auth.ts)）防计时侧信道；错误响应不暴露 secret / 代理凭证 / 完整堆栈。
+- **越权读防护**：快照/事件接口无账号体系，`jobId` 用**全 UUID**（128bit 熵）充当不可猜的「能力令牌」，防相邻 id 枚举读到他人报告。
 
 ### 7.4 可观测与质量闭环
 
 **线上可观测**：
 
 - **事件流**：每次生成的关键事件（来源、首 token、阶段、错误、5W1H、限流）落 D1 `events`，可按 `jobId` 回放。
-- **控制台**（[src/routes/admin.ts](src/routes/admin.ts)，`ADMIN_TOKEN` 保护）：`/admin/jobs`（最近作业）、`/admin/jobs/:id/events`（单作业事件流）、`/admin/events`（全局事件，可按 jobId/type 过滤）、`/admin/system`（绑定健康 + Gemini key 数/冷却数）、`/admin/transcript`（纯字幕抓取诊断，不碰 Gemini，`full=1` 可导出 segments + 章节用于烧录 fixture）。
+- **控制台**（[src/routes/admin.ts](src/routes/admin.ts)，`ADMIN_TOKEN` 保护）：`/admin/jobs`（最近作业）、`/admin/jobs/:id/events`（单作业事件流）、`/admin/events`（全局事件，可按 jobId/type 过滤）、`/admin/system`（绑定健康 + Gemini key 数/冷却数 + **探测出的 `capacity` + 实时 `concurrency`（占用/排队）**）、`/admin/transcript`（纯字幕抓取诊断，`full=1` 可导出 segments + 章节用于烧录 fixture）。
+- **平台级可观测**：`wrangler.toml` 开 `[observability]`，每次调用的 CPU/内存/异常/状态持久化可查；疑难（如 worker 静默被终止）用 Cloudflare `workersInvocationsAdaptive`（GraphQL）按 `status`（success / exceededResources / clientDisconnected / scriptThrewException）实测归因，**依实测数据归因，而非主观推断**。
 - **每篇自检**：`judgeArticle`（LLM-as-Judge）对忠实性/连贯性/扣题/可读性四维打分 + 改进建议，`score` 事件下推；失败不阻塞主流程。
 
 **离线 eval 评测台**（[eval/](eval/)，把「自评分」变成**可辩护的受控证据**）：
 
 ```mermaid
 flowchart LR
-  V["视频集 × {oneshot/quick/deep}"] --> GEN["调线上 /api/generate 生成"]
-  GEN --> M1["确定性硬指标（零 LLM、可复现）<br/>章节数·收尾多样性·机械重复·专名/数字密度"]
-  GEN --> M2["接地忠实度 grounded faithfulness<br/>抽 claim → 逐条核对全文字幕"]
-  GEN --> M3["LLM 评审（DeepSeek，软信号）"]
+  GEN["生成模型 EVAL_PROVIDER<br/>(默认 deepseek)"] --> ART["文章 × {oneshot/quick/deep}"]
+  PICK["pickAuditProvider<br/>自动选「与生成器不同且可用」的审计模型"] --> M2
+  PICK --> M3
+  ART --> M1["确定性硬指标（零 LLM、可复现）<br/>章节数·收尾多样性·机械重复·专名/数字密度"]
+  ART --> M2["接地忠实度 grounded faithfulness<br/>抽 claim → 逐条核对全文字幕（审计模型）"]
+  ART --> M3["交叉评审（审计模型 ≠ 生成器 → 破 self-preference）"]
   M1 & M2 & M3 --> CORR["判别力测试 discrimination test<br/>注假/打乱/截断 → 分数应暴跌"]
-  CORR --> REP["eval/report.md 对照表 + 证据"]
+  CORR --> REP["eval/report.md：标注「谁生成 / 谁审计」+ 对照表 + 证据"]
 ```
 
-设计要点：① **确定性硬指标**零 LLM、可复现，是硬证据；② **接地忠实度**抽原子 claim 逐条对**全文字幕**核验（supported/unsupported/contradicted），可审计、列出无依据 claim，专抓臆造；③ **LLM 评审**与生成器同模型有 self-preference 偏好，**仅作软信号**；④ **判别力测试**对合格文章注入假数据/打乱段落/截断，验证「尺子」本身有效（分数必须暴跌）。这给生成质量提供**论据而非自说自话**。评测台用 `X-Eval-Token=ADMIN_TOKEN` 免 Turnstile，`forceMode` 强制 oneshot/quick/deep 做基线对照。
+设计要点：① **确定性硬指标**零 LLM、可复现，是硬证据；② **接地忠实度**抽原子 claim 逐条对**全文字幕**核验（supported/unsupported/contradicted），可审计、列出无依据 claim，专抓臆造；③ **交叉评审**：审计模型由 `pickAuditProvider`（[eval/lib.mjs](eval/lib.mjs)）**自动判断生成所用 provider，再选一个不同且可用的模型**（DeepSeek ↔ Gemini）来跑接地忠实度与主观评审，从根上破 self-preference，**报告头部明确标注「谁生成、谁审计」**；仅当只配置了单一 provider 才回退同模型自评并在报告里标注「仅软信号」；④ **判别力测试**对合格文章注入假数据/打乱段落/截断，验证「尺子」本身有效（分数必须暴跌）。这给生成质量提供**论据而非自说自话**。评测台用 `X-Eval-Token=ADMIN_TOKEN` 免 Turnstile，`forceMode` 强制 oneshot/quick/deep 做基线对照。
 
 ---
 
@@ -444,17 +578,20 @@ flowchart LR
 | # | 取舍 | 选择 | 依据 |
 |---|---|---|---|
 | 1 | 架构形态 | **单 Worker + 明确商业化路线** | 最贴合 Worker 题目；主链路保留实时流式；模块边界即未来服务边界 |
-| 2 | 主生成是否进队列 | **不进队列，同步流式** | 流式实时性是体验核心；并发压力交给并发闸 + DO 上限，不破坏「生成一点看一点」 |
+| 2 | 主生成与队列 | **饱和才排队，保流式** | 普通请求不排队、保「生成一点看一点」；仅全局并发满时在流内排队给位次+ETA，不是破坏流式的异步队列 |
 | 3 | 长文生成 | **多阶段受控管线**（非一次性、非自主 agent） | 窗口装得下但注意力装不下；分片精读 + 逐段写解决 lost-in-the-middle |
 | 4 | 字幕抓取 | **下沉yt-dlp 自研服务** | Worker fetch 无代理 + 出口风控 + GFW 三重现实下的唯一稳定解 |
 | 5 | Gemini 调用 | **生产 REST，SDK 仅作 eval/降级** | 精确控制 streaming/错误/限流/包体；避免 SDK 重依赖打进 bundle |
 | 6 | 状态存储 | **D1（结构化）+ KV（正文/缓存/限流）** | 覆盖 5W1H 上下文、断点恢复、回放；R2 留作商业化归档 |
 | 7 | 章节 ID | **服务端确定性哈希**，不靠 LLM 锚点 | LLM 不能保证稳定锚点；确定性结构是 5W1H 上下文边界的基础 |
-| 8 | 说话人识别 | **砍掉音色识别，单嘉宾高置信才具名** | 纯字幕不可靠；宁可信息少不可错误归属 |
+| 8 | 说话人识别 | **移除音色识别，单嘉宾高置信才具名** | 纯字幕不可靠；信息略少可接受，错误归属不可接受 |
 | 9 | 前端框架 | **Preact + Vite** | 比 React/Next 轻、包体小；又比 Vanilla 更好组织流式/章节/5W1H 多区域状态 |
-| 10 | 并发控制 | **DO 原子计数 + isolate 信号量**，非队列 | KV 非原子不适合计数器；两层闸钳住在途调用，杜绝并发雪崩 |
+| 10 | 并发控制 | **DO 原子计数 + FIFO 队列 + 自适应信号量** | KV 非原子不适合计数器；满了排队给位次+ETA、心跳 TTL 防止槽位泄漏，两层闸杜绝并发雪崩 |
 | 11 | 质量度量 | **确定性指标 + 接地忠实度 + 判别力测试**为硬证据，LLM-judge 为软信号 | 同模型自评有偏差；用可证伪的尺子背书 |
-| 12 | 防滥用 | **公开页 + 限流 + Turnstile + 预算 + 硬钳** | 公开 demo 低摩擦，又不裸奔；硬钳绕不过 prompt |
+| 12 | 防滥用 | **限流 + Turnstile + 全局预算 + 硬钳**，不按 IP 日预算 | 公开 demo 低摩擦；按 IP 日预算会误限高频合法访问、又挡不住分布式滥用 |
+| 13 | 失败恢复 | **章节级续传**（持久化 `ResumePlan`，只补未完成章节） | 长文生成慢且贵，整篇重来浪费用户已等的时间；上游只跑一次 |
+| 14 | 内存超限 | **实测归因后定点修泄漏，不急着分段** | GraphQL 实测是内存（reader 泄漏 + ResumePlan O(N²)）非结构性；observability 驱动再决定是否分段 |
+| 15 | 并发/分段参数 | **按环境探测自适应，不写死魔法数** | 同份代码可移植；CF 上稳在 I/O 安全值，无需手调；env 可覆盖作逃生舱 |
 
 ---
 
@@ -481,7 +618,7 @@ flowchart LR
 
 **演进项**（按价值/负载触发，不是第一天就上）：
 
-- **断线续播升级**：把活跃 job 托管到**按 job 的 Durable Object**，事件日志支持 `GET /events?after=seq` 的 **cursor replay**，断网/多端订阅/取消都完整（当前 MVP 是 partial 快照恢复）。
+- **断线续播升级**：当前已实现**章节级续传**（`POST /jobs/:id/resume`，从失败章节接着跑、复用已完成章节，见 §5.3）。进一步可把活跃 job 托管到**按 job 的 Durable Object**，事件日志支持 `GET /events?after=seq` 的 **cursor replay**，做到 token 级续传、多端实时订阅、跨标签页同步与取消。
 - **异步旁路**：字幕预热、失败重试、批量评估、导出/审计归档走 **Cloudflare Queues**（`QUEUE_ENABLED` 已预留开关，关闭时主链路不受影响）。
 - **长期归档**：完整字幕/HTML/模型原始响应/回放包迁移 **R2**（KV 不适合大对象长期存）。
 - **抓取规模化**：自研微服务从单机 → **多区域集群 + 代理池 + 熔断/健康检查**，降低单点与封禁风险。
@@ -507,7 +644,7 @@ flowchart LR
 | `events` | 事件流（回放/快照） | (job_id, seq) 唯一 · type · payload_json |
 | `eval_runs` | 评估留痕 | prompt_version · model · case_id · score_json |
 
-**KV**（`ARTICLE_KV`）：`article:{jobId}:partial`（24h，断点恢复）· `article:{jobId}:markdown`（72h，最终正文）· `article:{jobId}:speaker`（72h）· `transcript:v1:{videoId}:{lang}`（7d，字幕缓存）· `rate:{bucket}:{idHash}` · `budget:{provider}:{day}` · `gemini:key:{fp}:cooldown`（10min）。
+**KV**（`ARTICLE_KV`）：`article:{jobId}:partial`（24h，展示恢复）· `article:{jobId}:markdown`（72h，最终正文）· `article:{jobId}:resume`（24h，章节级续传计划）· `article:{jobId}:meta`（72h，截断字幕原文 + 视频信息，供历史/控制台右侧渲染）· `article:{jobId}:speaker`（72h）· `transcript:v1:{videoId}:{lang}`（7d，字幕缓存）· `rate:{bucket}:{idHash}` · `budget:{provider}:{day}` · `gemini:key:{fp}:cooldown`（10min）。
 
 ### 10.2 技术栈
 
@@ -523,7 +660,7 @@ wrangler d1 migrations apply youtube_transcript_article_worker --remote
 
 # Secrets（前端永不可见）
 wrangler secret put GEMINI_API_KEYS         # JSON 数组，如 ["AIza..."]
-wrangler secret put DEEPSEEK_API_KEY        # 可选：备用 provider
+wrangler secret put DEEPSEEK_API_KEYS       # 可选：备用 provider，JSON 数组 ["sk-..."]
 wrangler secret put ADMIN_TOKEN             # 控制台 / eval 免验证
 wrangler secret put TRANSCRIPT_SERVICE_URL  # yt-dlp 自研服务
 wrangler secret put TRANSCRIPT_SERVICE_TOKEN
@@ -533,7 +670,7 @@ npm run deploy            # mock 演示（不耗额度）
 npm run deploy:real       # 真实 Gemini（--var GEMINI_MODE:real）
 ```
 
-**资源开关与免费边界**：`vars` 中 `QUEUE_ENABLED` / `GEMINI_MODE` / `TRANSCRIPT_SERVICE_URL` / `TURNSTILE_SITEKEY` / `BROWSER_PROVIDER_ENABLED` 可配置；Workers / D1 / KV / Durable Object / Workers AI 均可从免费额度起步；Gemini AI Studio key 免费层有额度限制；自研字幕服务与代理是可选增强，未配置时 `fixture` 演示仍可用。
+**资源开关与免费边界**：实跑在 **Workers Free 计划**——`[observability]` 已开（调用日志/异常/资源用量可查）；**128MB 内存是不可调的硬上限**（`cpu_ms` 在 Free 不可配），调度据此设计（见 §7.1）。调参全走 env 逃生舱、默认由 `capacity` 自适应：`LLM_MAX_INFLIGHT` / `MAP_CONCURRENCY` / `FANOUT_CONCURRENCY` / `MAX_EXTERNAL_SUBREQUESTS` / `SEGMENT_WALL_BUDGET_MS` / `RATE_LIMIT_GENERATE_PER_HOUR` / `GEMINI_MODELS`；功能开关 `QUEUE_ENABLED` / `GEMINI_MODE` / `TRANSCRIPT_SERVICE_URL` / `TURNSTILE_SITEKEY`。Workers / D1 / KV / DO / Workers AI 均从免费额度起步；自研字幕服务与代理是可选增强，未配置时 `fixture` 演示仍可用。
 
 ### 10.4 本地运行与质量检查
 

@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "preact/hooks";
 import type { CaptionMode, CommandProps, LlmProvider, ToneLevel } from "../types";
-import { STYLE_TEMPLATES } from "../constants";
+import { FIXTURE_DEMO_URL, STYLE_TEMPLATES } from "../constants";
 import { loadTurnstileScript } from "../lib";
 import { Icon } from "../Icon";
 
@@ -24,6 +24,7 @@ export function CommandFields({ command, submitLabel, onSubmit }: { command: Com
     { value: "fixture", label: "示例字幕", desc: "内置演示视频的字幕，离线可用、最快，用于稳定演示。" }
   ];
   const activeMode = modes.find((mode) => mode.value === command.captionMode) ?? modes[0];
+  const fixtureLocked = command.captionMode === "fixture"; // 示例字幕 → URL 锁定为演示视频
   const providers: Array<{ value: LlmProvider; label: string; disabled?: boolean }> = [
     { value: "gemini", label: "Gemini" },
     { value: "deepseek", label: "DeepSeek", disabled: !command.deepseekAvailable }
@@ -38,8 +39,22 @@ export function CommandFields({ command, submitLabel, onSubmit }: { command: Com
   return (
     <>
       <div className="fieldBlock">
-        <label htmlFor="youtube-url">YouTube 链接</label>
-        <input className="inp" id="youtube-url" name="youtubeUrl" type="url" value={command.youtubeUrl} onInput={(event) => command.onUrl(event.currentTarget.value)} />
+        <label htmlFor="youtube-url">
+          YouTube 链接
+          {fixtureLocked && <span className="lockTag"><Icon name="lock" /> 示例字幕已锁定演示视频</span>}
+        </label>
+        <input
+          className={fixtureLocked ? "inp locked" : "inp"}
+          id="youtube-url"
+          name="youtubeUrl"
+          type="url"
+          value={fixtureLocked ? FIXTURE_DEMO_URL : command.youtubeUrl}
+          disabled={fixtureLocked}
+          onInput={(event) => command.onUrl(event.currentTarget.value)}
+        />
+        {fixtureLocked && (
+          <span className="fieldNote">已选「示例字幕」：链接锁定为内置演示视频（Marc Andreessen · a16z）。要换视频，请把「字幕来源」改为「自动」或「自研服务」。</span>
+        )}
       </div>
       <div className="fieldBlock">
         <label htmlFor="generation-request">生成要求（自由文本，自动注入并做安全隔离）</label>

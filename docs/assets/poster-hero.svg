@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" font-family="Inter,'Noto Sans SC',system-ui,sans-serif">
+  <defs>
+    <radialGradient id="glow" cx="82%" cy="8%" r="60%">
+      <stop offset="0" stop-color="#10b981" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#10b981" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="em" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#10b981"/><stop offset="1" stop-color="#3ddc97"/>
+    </linearGradient>
+    <pattern id="grid" width="34" height="34" patternUnits="userSpaceOnUse">
+      <path d="M34 0H0V34" fill="none" stroke="#ffffff" stroke-opacity="0.025"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="540" fill="#0c0e11"/>
+  <rect width="1200" height="540" fill="url(#grid)"/>
+  <rect width="1200" height="540" fill="url(#glow)"/>
+
+  <!-- brand -->
+  <rect x="60" y="44" width="44" height="44" rx="12" fill="rgba(61,220,151,0.1)" stroke="#2bb884"/>
+  <text x="82" y="76" text-anchor="middle" font-family="Newsreader,'Noto Serif SC',Georgia,serif" font-size="26" font-weight="700" fill="#3ddc97">L</text>
+  <text x="118" y="68" font-family="Newsreader,'Noto Serif SC',Georgia,serif" font-size="27" font-weight="700" fill="#f4f7f9">Lede</text>
+  <text x="118" y="86" font-size="12.5" fill="#9aa1ab">YouTube 字幕 → 中文深度文章</text>
+
+  <!-- tech pills top-right -->
+  <g font-size="12" fill="#9aa1ab">
+    <rect x="836" y="50" width="138" height="30" rx="9" fill="rgba(255,255,255,0.035)" stroke="rgba(255,255,255,0.08)"/>
+    <text x="905" y="69" text-anchor="middle">Cloudflare Worker</text>
+    <rect x="984" y="50" width="156" height="30" rx="9" fill="rgba(255,255,255,0.035)" stroke="rgba(255,255,255,0.08)"/>
+    <text x="1062" y="69" text-anchor="middle">Gemini + DeepSeek</text>
+  </g>
+
+  <!-- tagline -->
+  <text x="60" y="156" font-family="Newsreader,'Noto Serif SC',Georgia,serif" font-size="44" font-weight="700" fill="#f1efe8">把字幕，生成一份报告</text>
+  <text x="62" y="188" font-size="15.5" fill="#9aa1ab">抓字幕 · LLM 流式生成 · 章节级 5W1H · 全程网页实时渲染，部署在边缘 Worker</text>
+
+  <!-- browser mockup -->
+  <rect x="60" y="214" width="1080" height="288" rx="16" fill="#101317" stroke="rgba(255,255,255,0.08)"/>
+  <rect x="60" y="214" width="1080" height="40" rx="16" fill="#171b21"/>
+  <rect x="60" y="238" width="1080" height="16" fill="#171b21"/>
+  <circle cx="84" cy="234" r="5" fill="#f08a82"/><circle cx="102" cy="234" r="5" fill="#e0b15a"/><circle cx="120" cy="234" r="5" fill="#3ddc97"/>
+  <rect x="150" y="222" width="540" height="24" rx="8" fill="#0c0e11" stroke="rgba(255,255,255,0.08)"/>
+  <text x="166" y="238" font-family="JetBrains Mono,monospace" font-size="11.5" fill="#646b76">youtube-transcript-article-worker.pt7ace.workers.dev</text>
+
+  <!-- left: article -->
+  <text x="92" y="294" font-family="Newsreader,'Noto Serif SC',Georgia,serif" font-size="22" font-weight="700" fill="#f1efe8">对话安德森：AI 革命的万亿美金之问</text>
+  <text x="92" y="328" font-family="Newsreader,'Noto Serif SC',Georgia,serif" font-size="16" font-weight="700" fill="#3ddc97">智能经济：收入爆发与成本塌陷</text>
+  <g fill="#bcc2cc" font-family="Newsreader,'Noto Serif SC',Georgia,serif" font-size="13.5">
+    <text x="92" y="354">对话首先讨论 AI 产品如何从消费者订阅进入企业工作流。</text>
+    <text x="92" y="377">收入增长不是单点爆发，而是由更低的推理成本、更快的</text>
+    <text x="92" y="400">产品分发和更明确的业务价值共同推动……</text>
+  </g>
+  <rect x="92" y="420" width="60" height="24" rx="7" fill="rgba(61,220,151,0.12)" stroke="rgba(61,220,151,0.4)"/>
+  <text x="122" y="436" text-anchor="middle" font-size="11.5" font-weight="600" fill="#3ddc97">[5W1H]</text>
+  <!-- typing cursor -->
+  <rect x="160" y="420" width="2" height="24" fill="#3ddc97"/>
+
+  <!-- divider -->
+  <line x1="700" y1="278" x2="700" y2="478" stroke="rgba(255,255,255,0.08)"/>
+
+  <!-- right: 5W1H card -->
+  <text x="730" y="292" font-size="12.5" font-weight="700" fill="#e8eaed">章节 5W1H</text>
+  <rect x="730" y="302" width="380" height="92" rx="11" fill="rgba(255,255,255,0.035)" stroke="rgba(255,255,255,0.08)"/>
+  <g font-size="12">
+    <text x="746" y="326" font-weight="700" fill="#3ddc97">Who</text><text x="800" y="326" fill="#bcc2cc">Mark（嘉宾）</text>
+    <text x="746" y="350" font-weight="700" fill="#3ddc97">What</text><text x="800" y="350" fill="#bcc2cc">AI 收入增长、商业模式与单位成本下降</text>
+    <text x="746" y="374" font-weight="700" fill="#3ddc97">How</text><text x="800" y="374" fill="#bcc2cc">订阅 / 企业 token 计费 / 业务价值定价</text>
+  </g>
+  <!-- source audit card -->
+  <text x="730" y="424" font-size="12.5" font-weight="700" fill="#e8eaed">来源审计</text>
+  <g font-size="11.5">
+    <rect x="730" y="434" width="120" height="26" rx="8" fill="rgba(61,220,151,0.1)" stroke="rgba(61,220,151,0.3)"/>
+    <text x="790" y="451" text-anchor="middle" fill="#3ddc97">原始字幕 ✓</text>
+    <rect x="858" y="434" width="92" height="26" rx="8" fill="rgba(255,255,255,0.035)" stroke="rgba(255,255,255,0.08)"/>
+    <text x="904" y="451" text-anchor="middle" fill="#9aa1ab">语言 en</text>
+    <rect x="958" y="434" width="110" height="26" rx="8" fill="rgba(255,255,255,0.035)" stroke="rgba(255,255,255,0.08)"/>
+    <text x="1013" y="451" text-anchor="middle" fill="#9aa1ab">306 段 · 10.6 万字</text>
+  </g>
+
+  <!-- bottom caption -->
+  <text x="60" y="528" font-size="12" fill="#646b76">多阶段受控生成 · 章节级续传 · 饱和才排队 + 自适应资源调度 · 可证伪 eval · 来源审计透明</text>
+</svg>

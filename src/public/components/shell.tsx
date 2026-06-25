@@ -48,12 +48,6 @@ export function TopBar(props: {
       </nav>
 
       <span className="spacer" />
-      <span className="chip">
-        <span className="dot" /> API {props.health?.ok ? "99.8%" : "..."}
-      </span>
-      <span className="chip">
-        <span className="dot" /> Workers {props.health?.env ?? "local"}
-      </span>
       <button className={props.adminAuthed ? "adminBtn live" : "adminBtn"} type="button" onClick={props.adminAuthed ? props.onLogout : props.onLogin}>
         <Icon name={props.adminAuthed ? "unlock" : "lock"} /> {props.adminAuthed ? "已登录" : "未登录"}
       </button>
