@@ -1,215 +1,165 @@
-# YouTube 字幕中文文章生成器
+# Lede · YouTube 字幕 → 中文深度文章
 
-GitHub 仓库地址：`TODO: https://github.com/<owner>/<repo>`
+输入一个有字幕的 YouTube 链接，抓取字幕，调用 LLM **流式**生成一篇排版清晰的中文「对话/报告」文章，并支持章节级 **5W1H** 总结。部署在 Cloudflare Worker 上，全程网页实时渲染。
 
-部署公开 URL：`TODO: https://youtube-transcript-article-worker.<account>.workers.dev`
+- **在线地址**：https://youtube-transcript-article-worker.pt7ace.workers.dev
+- **GitHub 仓库**：`<填你的仓库地址>`
+- **题目示例视频**：https://www.youtube.com/watch?v=xRh2sVcNXQ8 （Marc Andreessen · a16z）
 
-这是一个 Cloudflare Worker 上的 Node.js / TypeScript 应用：输入 YouTube 视频链接，获取字幕，经过 Gemini 流式生成中文文章，页面实时渲染 HTML，并支持章节级 5W1H 总结。当前默认本地使用 mock Gemini 和内置示例字幕，避免 CI 和本地开发触达真实 YouTube/Gemini。
+> 技术栈：Cloudflare Workers + Hono · Preact + Vite + TypeScript · D1（job/section/summary/event）· KV（正文/限流/key 冷却）· Durable Object（全局并发）· Workers AI（语义切片嵌入）。LLM 双 provider：Gemini REST 流式为主，DeepSeek 为备，无损切换。
 
-## 技术栈
+---
 
-- Cloudflare Workers + Hono
-- Preact + Vite + TypeScript
-- D1：jobs、sections、summaries、events
-- KV：partial/final article、rate limit counters
-- Gemini REST streaming：生产主链路，不把 SDK 打进前端或默认 Worker bundle
+## 整体架构
+
+```
+浏览器 (Preact)
+   │  POST /api/generate           ← NDJSON 流式
+   ▼
+Cloudflare Worker (Hono)
+   ├─ 字幕层    resolveTranscript → 境外 yt-dlp 微服务 / fixture / Gemini 视频理解兜底
+   ├─ 画像层    profileContent     → 对话体 / 报告体 + 章节骨架（LLM 分类 + 客观门控）
+   ├─ 生成层    runArticlePipeline → Distill→Chunk→Map/Refine→Plan→逐段流式 Write
+   ├─ 自检层    judgeArticle       → 四维打分 + 改进建议（LLM-as-Judge）
+   └─ 存储      D1 (job/section/summary/event) · KV (正文/限流) · DO (并发闸)
+```
+
+代码按职责分层，单文件保持小而内聚（题目要求「模块拆分清晰、忌臃肿」）：
+
+| 目录 | 职责 |
+|---|---|
+| `src/routes/` | HTTP 入口：`generate`（主流式）、`summarize`（5W1H）、`jobs`（快照恢复）、`admin`（控制台）、`health` |
+| `src/services/transcript/` | 字幕抓取编排 + 策略（`external-service` / `fixture`）+ 缓存 + 来源审计 |
+| `src/services/llm/` | `pipeline`（多阶段生成）、`profile`（内容画像）、`gemini` / `deepseek`（provider）、`index`（统一收口 + 全局并发闸）、`prompts` |
+| `src/services/` | `context-store`(D1/KV)、`concurrency`(DO)、`rate-limit`、`turnstile`、`requirement-normalizer`、`section-parser` |
+| `src/public/` | 前端：`app.tsx`(壳+工作台) + `components/{shell,compose,generation,reading,console}` + `types`/`constants`/`lib`/`Icon` |
+| `src/utils/` | `sanitize`(Markdown→安全 HTML)、`ndjson`、`errors` |
+
+---
+
+## 1. YouTube 字幕：如何获取与处理
+
+**遇到的真实问题**：Cloudflare Worker 的 `fetch` 不支持配置代理；Worker 出口 IP 又常被 YouTube 风控/验证码拦；而把抓取放回大陆机器（上海阿里云）时，直连和明文代理都被 GFW 封死。逐一验证后结论是：**在 Worker 里直接抓 YouTube 不可靠**。
+
+**取舍**：把「重」的 YouTube 抽取下沉到一台**境外（香港）的 yt-dlp 微服务**，由它在能正常出网+挂代理的环境里完成字幕/元数据抓取，Worker 只消费规范化后的结果。三种来源：
+
+- **`fixture`**：内置题目视频的示例字幕，离线稳定，保证 demo 必成（题目建议的硬编码兜底）。
+- **`service` / `auto`**：调用境外 yt-dlp 服务（`TRANSCRIPT_SERVICE_URL`），拿到 `segments`（带时间戳）+ `metadata`（标题、描述、**章节**），KV 缓存 24h。
+- **Gemini 视频理解兜底**：当字幕链路返回可降级错误（`no_caption`/验证码/代理失败/解析失败）且 provider 是 Gemini 时，改用 Gemini 的 YouTube URL 视频理解直接生成——但**来源审计会明确标注为「非原始字幕」，绝不冒充转写**。
+
+**处理**：统一成 `segment` 列表 + 纯文本，并产出结构化 `sourceAudit`（方法 / 传输路径 / 是否原始字幕 / 语言 / 片段数 / 字符数 / 降级原因），在 UI「来源审计」面板透明展示。视频的真实**章节时间戳**会被保留，作为后续章节对齐生成的骨架。
+
+---
+
+## 2. 如何调用 Gemini 并实现流式输出
+
+### 为什么不是「一次性塞进去生成」
+
+**真实问题**：把 4 万+ 词的整篇字幕一次性丢给模型生成长文，会出现「lost in the middle」注意力衰减、末尾发散、风格塌缩——上下文窗口装得下（DeepSeek 128K / Gemini 1M），但**质量装不下**。
+
+**解法**：一条确定性控制流（非自主 agent）的**多阶段受控管线** `runArticlePipeline`：
+
+```
+Distill（把用户要求蒸成 Spec）
+  → Chunk（按 token 切片；可选 Workers AI 语义切片在主题边界切）
+  → Map/Reduce（快速概览）或 Refine（深度精读，逐片串行维护累积笔记）
+  → Plan（规划大纲）
+  → 逐段流式 Write（每段聚焦小窗口）
+```
+
+对**有真实章节**的视频（如题目视频），走更优的**章节对齐**路径：用视频自己的章节当骨架，按时间戳切片逐章写，再把相邻章归并成 **4–6 个主题大章（`##`）+ 小节（`###`）的两级版式**，对齐示例文档的「篇章感」而非流水账。分档按**语言感知的 token 估算**（中文 ≈0.7 token/字，英文 ≈4 字符/token），避免用字符数把中文长文误判。
+
+### 流式协议
+
+Gemini REST `streamGenerateContent`（`GEMINI_API_KEYS` 存在 Worker secret，前端永远拿不到 key），输出转成 **NDJSON** 逐条下推：
+
+```json
+{"jobId":"job_...","seq":12,"type":"delta","payload":{"text":"…"}}
+```
+
+前端用 `fetch().body.getReader()` 读取，**rAF 批渲染**把一帧内的 token 合并再 `setMarkdown`（避免每 token 全量重渲的 O(n²) 卡顿），并带打字机光标、流式目录/5W1H 增量长出。`jobId`/`lastSeq`/`partialMarkdown` 落 localStorage + 服务端 KV，刷新可断点恢复。
+
+### 韧性与并发（开发中踩到的两个坑）
+
+- **DeepSeek 流式中途 stall**：`reader.read()` 会无限挂起 → 加 25s 静默超时 + 每章重试 + key 池在 429/5xx 时短期冷却切换。
+- **并发取消导致章节空白**：多篇生成同时打 LLM 时，DeepSeek 限流 + Cloudflare 把部分请求 `Canceled`，章节流中断却被旧代码**静默吐空**。三层缓解：① `src/services/llm/index.ts` 把所有 provider 调用收口到一个**全局并发闸（信号量）**，钳住在途调用总数（防 `mapPool(5)×N 篇`爆几十路）；② Durable Object 限全局**同时生成数 ≤ 8**；③ 单章两次都失败时写入**可见降级标记**并在 `done` 事件带 `degraded`，前端提示可重试——不再静默空白。
+
+---
+
+## 3. 如何根据用户生成要求影响输出
+
+页面可选填一段自然语言要求。它**不会**直接拼进主生成 prompt，而是两步处理：
+
+1. **确定性安全预检**（`normalizeRequirements`）：把改规则/索取系统信息/越权/有害（宗教政治攻击、恐吓、煽动、情绪操纵）等内容剥离进 `rejectedRequests`，只留合法写作偏好；离谱篇幅（「200 万字」「0 字」）规范化到 简短/适中/详尽 三档。
+2. **蒸馏成结构化 Spec**（`distill`）：映射到题目的四类约束 —— **任务类型 / 输出风格 / 目标受众 / 约束条件**（+ 侧重 / 规避 / 输出语言），再注入到 Plan 与每段 Write。
+
+两个细节来自实测打磨：
+
+- **输出语言保真**：中文叙述钉死**简体**（DeepSeek 写中国/港台内容会漂繁体），但**直接引用的原话、专有名词、刻意对照保留的术语**按原语种字形照抄（对所有语言对称）。
+- **蒸馏平衡**：默认「提炼不复述」，但**提炼 ≠ 电报式压缩**——要完整自然的句子、专名全称，纠正过度压缩出的「电报体」。
+
+---
+
+## 4. 如何实现章节级 5W1H 总结
+
+生成完成后，服务端解析 Markdown 的 `##` 章节并生成**稳定 `sectionId`**（基于标题哈希）。前端点 `[5W1H]` 时**只发 `sectionId` + `jobId`**：
+
+```http
+POST /api/sections/:sectionId/5w1h     body: {"jobId":"job_..."}
+```
+
+**强约束**：若请求体携带 `articleMarkdown`/`fullArticle`/`transcript`/`sectionMarkdown` 等全文字段，接口直接 **400**——满足题目「不得由前端重新提交整篇文章」。服务端从 D1/KV 读回**本次生成的整篇文章 + 当前章节上下文**，生成固定结构的 Who/What/When/Where/Why/How JSON，前端按固定格式渲染。
+
+其中 **Who 做了安全门控**：只有当内容画像判定为**单嘉宾访谈且高置信**时才落具名说话人；否则不臆造「谁说的」。这是一个刻意的取舍——题目示例靠音色/视觉区分说话人，但纯字幕无法可靠区分，与其猜错不如不标（详见下节）。
+
+---
+
+## 5. 主要工程取舍与亮点
+
+- **单 Worker + 主生成不进队列**：流式实时性是体验核心，排队会破坏「生成一点看一点」。并发压力交给上面的并发闸 + DO 上限，而非异步队列。
+- **字幕抽取下沉到境外微服务**：是对「CF Worker fetch 无代理 + 出口风控 + GFW」三重现实的工程判断，不是架构能力不足。
+- **内容画像决定排版**：`profileContent` 用 LLM 分类 + **客观门控**（有问答结构/单嘉宾才走对话体）决定 dialogue / report，**置信度不足即安全回退报告体**——避免「猜错说话人=标错」。
+- **砍掉说话人音色识别**：评估后认为纯字幕下不可靠、且易引入臆造，主动放弃，改为「主持人 / 嘉宾名」的安全归属。宁可信息略少，不可错误归属。
+- **可证伪的质量闭环**：内置 `eval` 评测台（`npm run eval`），用 grounded faithfulness（对全文字幕核对，抓臆造）、确定性指标、判别力测试（注入错误看分数是否下降）给生成质量提供**论据**，而非自说自话；线上每篇生成也有 LLM-as-Judge 四维自检分。
+- **防滥用纵深**：Turnstile 人机验证 + 限流 + 每日 token 预算上限 + 对无理/有害 prompt 的确定性硬钳（章节数/字数上限，绕不过 prompt）。
+- **渲染安全**：Markdown 先转义 HTML，只放行极小安全标签集；控制台 `/api/admin/*` 用 `ADMIN_TOKEN` 保护。
+- **前端模块化**：2252 行的 `app.tsx` 拆为 `types/constants/lib/Icon + components/{shell,compose,generation,reading,console}`，依赖单向无环。
+
+---
 
 ## 本地运行
 
 ```bash
 npm install
 npx wrangler d1 migrations apply youtube_transcript_article_worker --local
-npm run dev
+npm run dev            # 默认 GEMINI_MODE=mock，可离线跑完整演示
+# 打开 http://localhost:8787
 ```
 
-一键启动：
+质量检查：
 
 ```bash
-npm run start:local
+npm run typecheck && npm run test && npm run build
+npm run eval          # 生成质量评测（DeepSeek-judge，本地）
 ```
 
-打开 `http://localhost:8787`。默认 `GEMINI_MODE=mock`，可本地 bypass 真实 Gemini key 限制完成完整演示。
-
-核心检查：
+## 部署
 
 ```bash
-npm run test
-npm run eval
-npm run typecheck
-npm run build
-```
-
-## YouTube 字幕获取和处理
-
-生产默认建议使用 `auto` 高可用字幕链路。用户不需要理解每个底层 provider；系统会按成本和真实性逐层升级，优先拿原始字幕，最后才使用 Gemini 视频理解兜底。
-
-- `auto`：高可用模式。内部依次尝试 `direct_public -> proxy_public -> browser_authenticated -> video_understanding`。
-- `fixture`：显式使用内置示例视频 `xRh2sVcNXQ8` 字幕，UI 会标注来源，不静默冒充真实字幕。
-- `direct`：兼容/调试模式。先尝试 `timedtext?type=list`，再解析 watch 页面 `captionTracks`，最后尝试 Innertube player API，支持公开人工字幕和公开 ASR 自动字幕。
-- `proxy`：兼容/调试模式。通过 Webshare + Cloudflare TCP sockets 走 HTTP CONNECT 抓取公开 watch/caption/Innertube player 地址；未配置时明确返回 `proxy_unavailable`。
-- `video_understanding`：当公开字幕链路返回 `no_caption`、验证码/风控、代理失败或解析失败等可降级错误时，改用 Gemini YouTube URL 视频理解生成文章。页面和存储 source 会标注 `video_understanding:gemini:youtube_url_video_understanding:gemini_api:unknown`，这不是原始字幕转写。
-
-`auto` 的升级规则：
-
-1. `direct_public`：Worker 直连公开视频字幕，最低成本，成功后立即返回。
-2. `proxy_public`：Webshare/ISP 代理路径，解决 Cloudflare 出口 IP、地区或验证码风控；不解决登录态权限。
-3. `browser_authenticated`：Cloudflare Browser Run + Playwright，使用服务专用测试账号的 storage state，处理登录后才暴露字幕轨道的场景。
-4. `video_understanding`：Gemini YouTube URL 理解，最后兜底，严格标注为非原始字幕。
-
-解析后字幕统一成 segment 列表和纯文本，并产出结构化 `sourceAudit`。审计模型第一层区分 `transcript` 和 `video_understanding`；字幕来源再区分 `timedtext_list`、`watch_caption_tracks`、`innertube_player`、`browser_caption_tracks`、`browser_network_timedtext`、`known_fixture` 和 `cache`；传输路径区分 `direct_fetch`、`webshare_proxy`、`cloudflare_browser_run`、`local_fixture`、`kv_cache` 和 `gemini_api`。UI 会展示内容来源、字幕方法、传输路径、是否原始字幕、语言、片段数、字符数和降级原因。
-
-公开抓取边界：
-
-- 支持公开可访问且 YouTube 暴露字幕轨道的视频。
-- 默认公开链路不使用用户账号、用户 Cookie 或用户密码。
-- `browser_authenticated` 只使用服务专用测试账号的预登录 storage state。不要接收或保存终端用户账号密码。
-- `login_required` 表示该视频需要账号验证；`auto` 会在 browser provider 启用且已配置会话时尝试登录态字幕链路。
-- `no_caption` 表示该视频没有公开字幕轨道；验证码/风控、代理失败或解析失败表示当前公开字幕链路不可用。这些情况可以走 Gemini YouTube URL 视频理解兜底，但输出必须标注来源，不能冒充字幕提取结果。
-- Webshare 只解决出口 IP 风控、验证码或区域网络不稳定，不绕过账号权限。
-- fixture 只用于显式演示，不能冒充真实字幕。
-
-## 登录态浏览器 provider
-
-浏览器 provider 使用 Cloudflare Browser Run 和 Cloudflare 的 Playwright fork。Wrangler 配置需要：
-
-```toml
-compatibility_flags = ["nodejs_compat"]
-
-[browser]
-binding = "MYBROWSER"
-```
-
-生产启用：
-
-```bash
-wrangler secret put YOUTUBE_BROWSER_STORAGE_STATE_JSON
-wrangler deploy --keep-vars --var BROWSER_PROVIDER_ENABLED:true --var BROWSER_MAX_DURATION_MS:45000
-```
-
-`YOUTUBE_BROWSER_STORAGE_STATE_JSON` 是 Playwright `storageState` JSON，由管理员用服务专用测试账号在本地人工登录后导出。服务不会接收用户账号密码，也不会把 cookie/storage state 返回前端或写日志。
-
-手动 smoke 流程：
-
-1. 使用测试账号在本地 Playwright/Chrome 登录 YouTube。
-2. 导出 Playwright storage state JSON。
-3. 写入 `YOUTUBE_BROWSER_STORAGE_STATE_JSON` secret。
-4. 将 `BROWSER_PROVIDER_ENABLED` 设置为 `true` 并部署。
-5. 打开 Console 系统状态，确认 `浏览器` 和 `浏览器会话` 都显示 configured/ready。
-6. 用需要登录后才能看到字幕的视频测试 `auto`。
-
-浏览器 provider 的最短路径是：打开 watch 页，解析 `ytInitialPlayerResponse`，监听 `youtubei/v1/player` 和 `timedtext` 响应；一旦拿到字幕 `baseUrl` 或 payload 就解析并关闭浏览器。
-
-## Gemini 流式输出
-
-生产设计使用 Gemini REST `streamGenerateContent`，Worker 保存 `GEMINI_API_KEYS` secret，前端永远拿不到 key。`GEMINI_API_KEYS` 必须是 JSON 字符串数组，即使只有一个 key 也按数组配置：
-
-```json
-["AIza...primary"]
-```
-
-Worker 会在 `429`、`503` 或 `5xx` 时自动把当前 key 放入短期冷却，并尝试下一个 key。冷却标记只保存 key hash，不保存原始 key。
-
-当字幕抓取成功时，Gemini 只接收规范化后的字幕文本。当字幕抓取失败且属于可降级的公开视频字幕不可用场景时，Worker 调用 Gemini 的 YouTube URL 视频理解能力，将公开视频 URL 作为输入生成文章，并在 source 中保留原失败原因和 fallback 标记。
-
-本地 `wrangler dev` 如果 shell 里存在 `HTTP_PROXY`、`HTTPS_PROXY` 或 `ALL_PROXY`，会影响 workerd 的网络层。测试 Webshare/ISP 代理时建议这样启动：
-
-```bash
-env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy npm run dev
-```
-
-默认本地：
-
-```toml
-GEMINI_MODE = "mock"
-```
-
-真实 Gemini 手动 smoke：
-
-```bash
-wrangler secret put GEMINI_API_KEYS
-# 将 wrangler.toml 或部署环境变量 GEMINI_MODE 设置为 real
-npm run deploy:real
-```
-
-如果只想部署 mock 演示，可使用 `npm run deploy`。真实 Gemini 生产部署使用 `npm run deploy:real`，它会通过 `--var GEMINI_MODE:real` 覆盖默认 mock 变量，并用 `--keep-vars` 保留已经上传的 Worker secrets。
-
-流式协议是 NDJSON。每条事件包含：
-
-```json
-{"jobId":"job_...","seq":1,"type":"delta","payload":{"text":"..."}}
-```
-
-前端使用 `fetch().body.getReader()` 读取，实时更新文章，并把 `jobId`、`lastSeq`、`partialMarkdown` 保存到 localStorage。服务端也将 events 写入 D1、partial/final markdown 写入 KV，刷新后可通过 snapshot 恢复。
-
-## 用户生成要求
-
-用户自然语言要求不会直接进入主生成 prompt。系统先做确定性安全预检，再映射到四类约束：
-
-- 任务类型
-- 输出风格
-- 目标受众
-- 约束条件
-
-高风险注入类要求会进入 `rejectedRequests`，不会进入主文章生成约束。
-
-## 章节级 5W1H
-
-主文章生成完成后，服务端解析 Markdown `##` 章节并生成稳定 `sectionId`。前端点击 `[5W1H]` 时只发送：
-
-```json
-{"jobId":"job_..."}
-```
-
-接口路径携带 `sectionId`：
-
-```http
-POST /api/sections/:sectionId/5w1h
-```
-
-如果请求体包含 `articleMarkdown`、`fullArticle`、`transcript`、`sectionMarkdown` 等全文/正文字段，接口会直接返回 400。服务端从 D1/KV 读取整篇文章和当前章节上下文，再生成固定 Who / What / When / Where / Why / How JSON。
-
-## 主要工程取舍
-
-- 单 Worker 是题目约束和流式体验下的 MVP 最优路径，不是架构能力不足。
-- 主文章生成不进队列，确保用户实时看到输出。
-- D1 存结构化 job/events/sections/summaries，KV 存大文本和限流计数。
-- 默认 CI 不调用真实 Gemini/YouTube，避免额度、风控和网络波动。
-- Markdown 渲染前先转义 HTML，只允许极小的安全标签集合。
-- 管理接口 `/api/admin/*` 使用 `ADMIN_TOKEN` 保护。
-
-## 免费/付费边界
-
-- Cloudflare Workers、D1、KV、Queues 都可从免费额度开始，但公开站点必须限流。
-- Gemini AI Studio API key 可从 [AI Studio](https://aistudio.google.com/api-keys) 获取；免费层有额度限制。
-- Webshare 代理为可选增强，用于公开视频的 YouTube 验证码/风控场景；未配置不影响直连和示例字幕演示。
-- R2、Turnstile、Durable Objects、Workflows 是商业化升级项，不是默认部署依赖。
-
-## Cloudflare 资源创建
-
-查看命令：
-
-```bash
-bash scripts/setup-cloudflare-resources.sh
-```
-
-典型流程：
-
-```bash
+# 资源
 wrangler d1 create youtube_transcript_article_worker
 wrangler kv namespace create youtube_transcript_article_kv
-wrangler queues create youtube-transcript-article-side-tasks
 wrangler d1 migrations apply youtube_transcript_article_worker --remote
-
-wrangler secret put GEMINI_API_KEYS
-wrangler secret put ADMIN_TOKEN
-
-# 可选 Webshare
-wrangler secret put WEBSHARE_PROXY_HOST
-wrangler secret put WEBSHARE_PROXY_PORT
-wrangler secret put WEBSHARE_USERNAME
-wrangler secret put WEBSHARE_PASSWORD
-
-npm run deploy
+# 密钥（前端永不可见）
+wrangler secret put GEMINI_API_KEYS         # JSON 数组，如 ["AIza..."]
+wrangler secret put DEEPSEEK_API_KEY        # 可选：备用 provider
+wrangler secret put ADMIN_TOKEN             # 控制台
+wrangler secret put TRANSCRIPT_SERVICE_URL  # 境外 yt-dlp 服务
+wrangler secret put TRANSCRIPT_SERVICE_TOKEN
+wrangler secret put TURNSTILE_SECRET        # 可选：人机验证
+# 部署（把 wrangler.toml 里的 database_id / KV id 填成真实值后）
+npm run deploy            # mock 演示
+npm run deploy:real       # 真实 Gemini（--var GEMINI_MODE:real）
 ```
 
-部署前需要把 Cloudflare 返回的真实 `database_id` 和 KV namespace `id` 写入 `wrangler.toml`。
+> 免费/付费边界：Workers / D1 / KV / Durable Object / Workers AI 均可从免费额度起步；Gemini AI Studio key 免费层有额度限制；境外字幕服务与 Webshare 代理是可选增强，未配置时 `fixture` 演示仍可用。
