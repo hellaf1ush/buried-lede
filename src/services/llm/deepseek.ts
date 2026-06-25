@@ -22,15 +22,42 @@ export function deepseekAvailable(env: Env): boolean {
   return Boolean(env.DEEPSEEK_API_KEY);
 }
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// 请求超时 + 429/5xx 退避重试（背压 L6）：限流时不立即失败，退避后重试，让瞬时洪峰平滑。
 async function callDeepseek(env: Env, body: Record<string, unknown>): Promise<Response> {
-  return fetch(deepseekUrl, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${env.DEEPSEEK_API_KEY}`
-    },
-    body: JSON.stringify({ model, ...body })
-  });
+  let lastRes: Response | null = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 60_000);
+    try {
+      const res = await fetch(deepseekUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${env.DEEPSEEK_API_KEY}`
+        },
+        body: JSON.stringify({ model, ...body }),
+        signal: controller.signal
+      });
+      if ((res.status === 429 || res.status >= 500) && attempt < 2) {
+        lastRes = res;
+        clearTimeout(timer);
+        await sleep(1200 * (attempt + 1)); // 退避：1.2s / 2.4s
+        continue;
+      }
+      clearTimeout(timer);
+      return res;
+    } catch (error) {
+      clearTimeout(timer);
+      if (attempt < 2) {
+        await sleep(1200 * (attempt + 1));
+        continue;
+      }
+      throw error;
+    }
+  }
+  return lastRes!; // 重试用尽仍 429/5xx → 交回上层处理（会抛 429 / 触发跨 provider 互备）
 }
 
 export async function* deepseekStreamArticle(input: ArticleInput, env: Env): AsyncGenerator<string> {
@@ -121,13 +148,36 @@ export async function* deepseekStreamText(
   yield* streamOpenAiSseText(response);
 }
 
+// 读取带「不活跃超时」：若超过 idleMs 没有新数据块，判定流卡死、abort 并抛错，
+// 避免 DeepSeek 流式中途 stall 时 worker 无限干等。
+function readWithTimeout<T>(reader: ReadableStreamDefaultReader<T>, idleMs: number): Promise<ReadableStreamReadResult<T>> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reader.cancel().catch(() => {});
+      reject(new AppError("stream_interrupted", "DeepSeek 流式响应卡死（无数据超时）。", 504));
+    }, idleMs);
+    reader.read().then(
+      (r) => {
+        clearTimeout(timer);
+        resolve(r);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      }
+    );
+  });
+}
+
+const STREAM_IDLE_MS = 25_000;
+
 async function* streamOpenAiSseText(response: Response): AsyncGenerator<string> {
   const decoder = new TextDecoder();
   let buffer = "";
   const reader = response.body!.getReader();
 
   while (true) {
-    const { done, value } = await reader.read();
+    const { done, value } = await readWithTimeout(reader, STREAM_IDLE_MS);
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
     const lines = buffer.split("\n");

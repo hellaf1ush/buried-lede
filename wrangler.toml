@@ -35,3 +35,12 @@ migrations_dir = "migrations"
 [[kv_namespaces]]
 binding = "ARTICLE_KV"
 id = "9ffa29a67a3d46fe9b76bf0f5b325006"
+
+# 全局并发上限（背压 L3）：单个 DO 做原子计数，保护下游 LLM/香港服务不被洪峰打挂。
+[[durable_objects.bindings]]
+name = "CONCURRENCY"
+class_name = "ConcurrencyLimiter"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ConcurrencyLimiter"]

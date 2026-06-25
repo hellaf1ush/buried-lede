@@ -6,6 +6,7 @@ import {
   TranscriptError,
   downloadFromTrack,
   downloadViaYtdlp,
+  fetchMetadata,
   languageSummary,
   listLanguages,
   parseVideoId,
@@ -21,6 +22,7 @@ if (!config.authToken) {
 
 const SAFETY_MARGIN_MS = 5 * 60 * 1000; // URL 过期前 5 分钟就视为失效
 const DEFAULT_TTL_MS = 6 * 60 * 60 * 1000; // 无 expire 信息时的兜底缓存时长
+const META_TTL_MS = 24 * 60 * 60 * 1000; // metadata（description/章节）稳定，缓存 24h
 
 function safeEqual(a, b) {
   const ba = Buffer.from(a || "");
@@ -88,6 +90,27 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === "GET" && url.pathname === "/healthz") {
     return sendJson(res, 200, { ok: true, proxy: Boolean(config.proxyUrl), defaultLang: config.defaultLang });
+  }
+
+  // ——— 视频 metadata（description + chapters + uploader）———
+  if (req.method === "GET" && url.pathname === "/metadata") {
+    if (!authorized(req)) return sendJson(res, 401, { error: "unauthorized" });
+    const input = url.searchParams.get("v") || url.searchParams.get("url") || "";
+    if (!input) return sendJson(res, 400, { error: "missing_video" });
+
+    const videoId = parseVideoId(input) || input;
+    const startedAt = Date.now();
+    try {
+      const key = `meta:${videoId}`;
+      const cached = cacheGet(key);
+      if (cached) return sendJson(res, 200, { ok: true, cached: true, elapsedMs: Date.now() - startedAt, ...cached });
+      const meta = await fetchMetadata(videoId, { config });
+      cacheSet(key, meta, META_TTL_MS);
+      return sendJson(res, 200, { ok: true, cached: false, elapsedMs: Date.now() - startedAt, ...meta });
+    } catch (error) {
+      const te = error instanceof TranscriptError ? error : new TranscriptError("unknown", error.message);
+      return sendJson(res, te.status || 502, { ok: false, error: { code: te.code, message: te.message } });
+    }
   }
 
   // ——— 阶段一：查询可用字幕语言 ———

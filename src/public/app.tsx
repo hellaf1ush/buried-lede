@@ -1,4 +1,4 @@
-import { render } from "preact";
+import { Fragment, render } from "preact";
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { markdownToSafeHtml } from "../utils/sanitize";
@@ -67,6 +67,14 @@ type StreamEvent = {
   payload: Record<string, unknown>;
 };
 type PipelineStage = { stage: string; done?: number; total?: number; label?: string };
+type ContentProfileView = {
+  contentType: string;
+  format: "dialogue" | "report";
+  guestName: string | null;
+  participants: Array<{ name: string; role: string }>;
+  chapterCount: number;
+  reason: string;
+};
 type ArticleScore = {
   overall: number;
   dimensions: Array<{ name: string; score: number; reason: string }>;
@@ -119,8 +127,31 @@ type AdminSystemStatus = {
   gemini: { configured: boolean; keyCount: number; coolingCount: number };
 };
 
+type Notify = (message: string) => void;
+
 const partialStorageKey = "yt_article_partial_v1";
 const adminTokenKey = "tf_admin_token";
+
+// 进度剧场的固定时间线：从鉴权到质量自检。前 7 步在剧场展示，到「逐段写作」切到工作室视图。
+const TIMELINE: Array<{ key: string; label: string }> = [
+  { key: "auth", label: "鉴权校验" },
+  { key: "connect", label: "连接抓取服务" },
+  { key: "fetch", label: "拉取字幕" },
+  { key: "distill", label: "理解要求" },
+  { key: "chunk", label: "切分字幕" },
+  { key: "map", label: "提炼要点" },
+  { key: "plan", label: "规划结构" },
+  { key: "write", label: "逐段写作" },
+  { key: "judge", label: "质量自检" }
+];
+const WRITE_IDX = TIMELINE.findIndex((s) => s.key === "write");
+const PIPELINE_KEYS = ["distill", "chunk", "map", "plan", "write", "judge"];
+
+// 鉴权/验证类错误：跟抓取链路无关，给「返回表单」而非「换源降级」。
+const AUTH_ERROR_CODES = ["invalid_request", "turnstile_failed", "rate_limited", "unauthorized", "forbidden"];
+// 抓取链路类错误：换源降级（香港服务 / 示例字幕）才对症。
+const DOWNGRADEABLE_ERROR_CODES = ["captcha_or_blocked", "proxy_unavailable", "no_caption", "region_limited", "stream_interrupted"];
+const canDowngradeError = (code: string | undefined): boolean => (code ? DOWNGRADEABLE_ERROR_CODES.includes(code) : false);
 
 function App() {
   const [view, setView] = useState<AppView>("workspace");
@@ -128,8 +159,16 @@ function App() {
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
   const [adminToken, setAdminToken] = useState(() => sessionStorage.getItem(adminTokenKey) ?? "");
   const [showLogin, setShowLogin] = useState(false);
+  const [toast, setToast] = useState<{ message: string; key: number } | null>(null);
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   const adminAuthed = adminToken.length > 0;
+
+  const notify: Notify = (message) => {
+    setToast({ message, key: Date.now() });
+    clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(null), 2600);
+  };
 
   useEffect(() => {
     Promise.all([
@@ -146,16 +185,18 @@ function App() {
     setAdminToken(token);
     setShowLogin(false);
     setView("console");
+    notify("已进入控制台");
   }
 
   function logout() {
     sessionStorage.removeItem(adminTokenKey);
     setAdminToken("");
     setView("workspace");
+    notify("已退出后台");
   }
 
   return (
-    <main className="appShell">
+    <div className="appShell">
       <TopBar
         view={view}
         health={health}
@@ -170,14 +211,28 @@ function App() {
         <ConsolePage
           token={adminToken}
           capabilities={capabilities}
+          notify={notify}
           onOpenWorkspace={() => setView("workspace")}
         />
       ) : (
-        <WorkspacePage capabilities={capabilities} health={health} />
+        <WorkspacePage capabilities={capabilities} health={health} notify={notify} />
       )}
 
       {showLogin && <LoginModal onClose={() => setShowLogin(false)} onLogin={login} />}
-    </main>
+      <Toast toast={toast} />
+    </div>
+  );
+}
+
+function Toast({ toast }: { toast: { message: string; key: number } | null }) {
+  return (
+    <div className={toast ? "toast show" : "toast"}>
+      {toast && (
+        <>
+          <Icon name="check" /> {toast.message}
+        </>
+      )}
+    </div>
   );
 }
 
@@ -192,37 +247,40 @@ function TopBar(props: {
 }) {
   return (
     <header className="topBar">
-      <button className="brandButton" type="button" onClick={props.onWorkspace}>
-        <span className="brandMark">TF</span>
-        <span>
-          <strong>Transcript Forge</strong>
-          <small>AI Transcript to Article</small>
+      <button className="brand" type="button" onClick={props.onWorkspace}>
+        <span className="brandMark">
+          <span className="bm">L</span>
+        </span>
+        <span className="name">
+          <strong>Lede</strong>
+          <small>字幕 · 生成报告</small>
         </span>
       </button>
 
       <nav className="topNav" aria-label="Primary">
         <button className={props.view === "workspace" ? "navItem active" : "navItem"} onClick={props.onWorkspace} type="button">
-          <Icon name="workspace" /> Workspace
+          <Icon name="workspace" /> 工作台
         </button>
         <button className={props.view === "console" ? "navItem active" : "navItem"} onClick={props.onConsole} type="button">
-          <Icon name="console" /> Console
+          <Icon name="console" /> 控制台
         </button>
       </nav>
 
-      <div className="systemHealth" aria-label="System health">
-        <span className="healthChip">API {props.health?.ok ? "99.8%" : "..."}</span>
-        <span className="healthChip">Workers {props.health?.env ?? "local"}</span>
-      </div>
-
-      <button className="adminButton" type="button" onClick={props.adminAuthed ? props.onLogout : props.onLogin}>
-        <Icon name={props.adminAuthed ? "unlock" : "lock"} />
-        {props.adminAuthed ? "Studio Admin" : "Encrypted"}
+      <span className="spacer" />
+      <span className="chip">
+        <span className="dot" /> API {props.health?.ok ? "99.8%" : "..."}
+      </span>
+      <span className="chip">
+        <span className="dot" /> Workers {props.health?.env ?? "local"}
+      </span>
+      <button className={props.adminAuthed ? "adminBtn live" : "adminBtn"} type="button" onClick={props.adminAuthed ? props.onLogout : props.onLogin}>
+        <Icon name={props.adminAuthed ? "unlock" : "lock"} /> {props.adminAuthed ? "已登录" : "未登录"}
       </button>
     </header>
   );
 }
 
-function WorkspacePage({ capabilities, health }: { capabilities: Capabilities | null; health: Health | null }) {
+function WorkspacePage({ capabilities, health, notify }: { capabilities: Capabilities | null; health: Health | null; notify: Notify }) {
   const [youtubeUrl, setYoutubeUrl] = useState("https://www.youtube.com/watch?v=xRh2sVcNXQ8");
   const [generationRequest, setGenerationRequest] = useState("写给 AI 产品经理，深度商业杂志风格");
   const [captionMode, setCaptionMode] = useState<CaptionMode>("fixture");
@@ -239,6 +297,7 @@ function WorkspacePage({ capabilities, health }: { capabilities: Capabilities | 
   const [sourceAudit, setSourceAudit] = useState<ContentSourceAudit | null>(null);
   const [transcriptPreview, setTranscriptPreview] = useState<string | null>(null);
   const [transcriptTokens, setTranscriptTokens] = useState<number | null>(null);
+  const [profile, setProfile] = useState<ContentProfileView | null>(null);
   const [pipelineStage, setPipelineStage] = useState<PipelineStage | null>(null);
   const [score, setScore] = useState<ArticleScore | null>(null);
   const [jobId, setJobId] = useState<string | null>(null);
@@ -249,6 +308,14 @@ function WorkspacePage({ capabilities, health }: { capabilities: Capabilities | 
   const [status, setStatus] = useState("idle");
   const [savedPartial, setSavedPartial] = useState<SavedPartial | null>(null);
   const [error, setError] = useState<AppErrorView | null>(null);
+  const [startedAt, setStartedAt] = useState<number | null>(null);
+
+  // UI-only state（复刻自原型交互）
+  const [composeOpen, setComposeOpen] = useState(false);
+  const [fivewOpen, setFivewOpen] = useState<string | null>(null);
+  const [revealTranscript, setRevealTranscript] = useState(false);
+  const [showSuggest, setShowSuggest] = useState(false);
+
   const isGenerating = status === "connecting" || status === "running" || status === "transcript";
 
   useEffect(() => setSavedPartial(loadSavedPartial()), []);
@@ -283,6 +350,13 @@ function WorkspacePage({ capabilities, health }: { capabilities: Capabilities | 
   }, [youtubeUrl]);
 
   async function generate() {
+    // 前置人机验证守卫：启用了 Turnstile 但还没拿到 token，就不发请求、不进流程节点，
+    // 当场提示并把含验证控件的表单亮出来——避免进了进度剧场再被后端 invalid_request 拒。
+    if (capabilities?.turnstileSiteKey && !turnstileToken) {
+      notify("请先完成人机验证（Turnstile）再生成");
+      if (status !== "idle") setComposeOpen(true);
+      return;
+    }
     setError(null);
     setMarkdown("");
     setSections([]);
@@ -293,8 +367,14 @@ function WorkspacePage({ capabilities, health }: { capabilities: Capabilities | 
     setRequirements(null);
     setTranscriptPreview(null);
     setTranscriptTokens(null);
+    setProfile(null);
     setPipelineStage(null);
     setScore(null);
+    setShowSuggest(false);
+    setRevealTranscript(false);
+    setComposeOpen(false);
+    setFivewOpen(null);
+    setStartedAt(Date.now());
     setStatus("connecting");
 
     try {
@@ -307,7 +387,6 @@ function WorkspacePage({ capabilities, health }: { capabilities: Capabilities | 
 
       let nextMarkdown = "";
       // rAF 批渲染：把流入的 token 合并到一帧再 setMarkdown，避免每 token 全量重渲染（O(n²) 卡顿）。
-      // 吐字快→一帧合并多个；吐字慢→到了就渲。与模型速度自适应。
       let pendingFlush = 0;
       const flushMarkdown = () => {
         pendingFlush = 0;
@@ -336,6 +415,7 @@ function WorkspacePage({ capabilities, health }: { capabilities: Capabilities | 
           setSourceAudit(parseSourceAudit(event.payload.sourceAudit));
           if (typeof event.payload.transcriptPreview === "string") setTranscriptPreview(event.payload.transcriptPreview);
           if (typeof event.payload.transcriptTokens === "number") setTranscriptTokens(event.payload.transcriptTokens);
+          if (event.payload.profile) setProfile(event.payload.profile as ContentProfileView);
         }
         if (event.type === "stage") {
           setPipelineStage(event.payload as PipelineStage);
@@ -349,7 +429,6 @@ function WorkspacePage({ capabilities, health }: { capabilities: Capabilities | 
           scheduleFlush();
         }
         if (event.type === "checkpoint") {
-          // 落库节流由后端控制（每 ~2500 字一次），这里只在 checkpoint 时存本地恢复点。
           savePartial({ jobId: event.jobId, lastSeq: event.seq, partialMarkdown: nextMarkdown });
           setSavedPartial(loadSavedPartial());
         }
@@ -363,6 +442,7 @@ function WorkspacePage({ capabilities, health }: { capabilities: Capabilities | 
           setPipelineStage(null);
           localStorage.removeItem(partialStorageKey);
           setSavedPartial(null);
+          notify("报告生成完成");
         }
         if (event.type === "error") {
           if (pendingFlush) cancelAnimationFrame(pendingFlush);
@@ -383,6 +463,22 @@ function WorkspacePage({ capabilities, health }: { capabilities: Capabilities | 
     }
   }
 
+  function newReport() {
+    setStatus("idle");
+    setMarkdown("");
+    setSections([]);
+    setSummaries({});
+    setScore(null);
+    setSourceAudit(null);
+    setTranscriptPreview(null);
+    setError(null);
+    setJobId(null);
+    setLastSeq(0);
+    setPipelineStage(null);
+    setComposeOpen(false);
+    setStartedAt(null);
+  }
+
   async function restorePartial(partial: SavedPartial) {
     setError(null);
     try {
@@ -395,17 +491,19 @@ function WorkspacePage({ capabilities, health }: { capabilities: Capabilities | 
       setMarkdown(snapshot.markdown);
       setSections(snapshot.sections);
       setStatus(`${snapshot.status}_snapshot`);
+      notify("已恢复上次草稿");
     } catch {
       setJobId(partial.jobId);
       setLastSeq(partial.lastSeq);
       setMarkdown(partial.partialMarkdown);
       setSections([]);
       setStatus("partial_local");
+      notify("已恢复本地 partial 草稿");
     }
   }
 
   async function loadFiveWOneH(sectionId: string) {
-    if (!jobId) return;
+    if (!jobId || summaries[sectionId]) return;
     setError(null);
     try {
       const response = await fetch(`/api/sections/${encodeURIComponent(sectionId)}/5w1h`, {
@@ -421,75 +519,235 @@ function WorkspacePage({ capabilities, health }: { capabilities: Capabilities | 
     }
   }
 
+  function toggleFiveW(sectionId: string) {
+    const next = fivewOpen === sectionId ? null : sectionId;
+    setFivewOpen(next);
+    if (next) loadFiveWOneH(next);
+  }
+
+  // —— 派生状态：把真实生成生命周期映射到原型的三阶段 + 时间线步进 ——
+  const phase: "compose" | "generating" | "reading" =
+    status === "idle"
+      ? "compose"
+      : isGenerating
+        ? "generating"
+        : error && !markdown
+          ? "generating"
+          : "reading";
+
+  const stepIndex = (() => {
+    if (status === "completed") return TIMELINE.length;
+    if (score) return TIMELINE.findIndex((s) => s.key === "judge");
+    if (pipelineStage) {
+      const i = PIPELINE_KEYS.indexOf(pipelineStage.stage);
+      if (i >= 0) return 3 + i;
+    }
+    if (markdown) return WRITE_IDX;
+    if (sourceAudit) return 3;
+    if (status === "connecting") return 0;
+    if (isGenerating) return 2;
+    return -1;
+  })();
+
+  const errored = Boolean(error) && phase === "generating";
+  // 鉴权/验证类错误归到「鉴权校验」步，抓取类错误才归到 连接/拉取 步。
+  const authError = error ? AUTH_ERROR_CODES.includes(error.code) : false;
+  const erroredStep = authError ? 0 : sourceAudit ? 3 : 2;
+
+  const commandProps = {
+    youtubeUrl,
+    generationRequest,
+    captionMode,
+    provider,
+    tone,
+    serviceAvailable: Boolean(capabilities?.serviceAvailable),
+    deepseekAvailable: Boolean(capabilities?.deepseekAvailable),
+    isGenerating,
+    onUrl: setYoutubeUrl,
+    onRequirement: setGenerationRequest,
+    onCaptionMode: setCaptionMode,
+    onProvider: setProvider,
+    onTone: setTone,
+    outputLang,
+    onOutputLang: setOutputLang,
+    pipelineMode,
+    onPipelineMode: setPipelineMode,
+    langChoice,
+    availableLanguages,
+    langStatus,
+    onLangChoice: setLangChoice,
+    turnstileSiteKey: capabilities?.turnstileSiteKey ?? null,
+    turnstileResetKey,
+    onTurnstileToken: setTurnstileToken
+  };
+
+  const mainClass =
+    phase === "compose" ? "main compose" : phase === "reading" ? "main reading" : stepIndex >= WRITE_IDX ? "main streaming" : "main";
+
+  const showStudioLayout = phase === "reading" || (phase === "generating" && stepIndex >= WRITE_IDX && !errored);
+
   return (
-    <div className="workspacePage">
+    <section className="view show workspace">
       <aside className="leftRail">
-        <div className="railSection">
-          <span className="railLabel">Workspace</span>
-          <div className="workspaceSelect">TF Editorial Studio <Icon name="chevron" /></div>
+        <div className="wsSelect">
+          Lede Studio <Icon name="chevron" />
         </div>
-        <StatusStack
-          health={health}
-          capabilities={capabilities}
-          status={status}
-          sourceAudit={sourceAudit}
-          requirements={requirements}
-          transcriptPreview={transcriptPreview}
-          transcriptTokens={transcriptTokens}
-          pipelineStage={pipelineStage}
-          lastSeq={lastSeq}
-          savedPartial={savedPartial}
-          onRestore={restorePartial}
-        />
-        {sections.length > 0 && <SectionList sections={sections} onSummary={loadFiveWOneH} />}
+        <div className={isGenerating ? "runBadge active" : "runBadge"}>
+          <span className="rIcon">
+            <Icon name={isGenerating ? "spark" : phase === "reading" ? "check" : "doc"} />
+          </span>
+          <span className="rText">
+            <strong>{phase === "compose" ? "待机" : phase === "reading" ? "已完成" : "生成中"}</strong>
+            <small>{jobId ?? "填写参数开始"}</small>
+          </span>
+          <span className="rMeta">seq {lastSeq}</span>
+        </div>
+
+        {sections.length > 0 && (
+          <div className="card pad tocCard">
+            <div className="tocTitle">报告目录</div>
+            {sections.map((section) => (
+              <button className="tocRow" key={section.id} type="button" onClick={() => toggleFiveW(section.id)}>
+                <span className="num">{String(section.idx + 1).padStart(2, "0")}</span>
+                <strong>{section.title}</strong>
+              </button>
+            ))}
+          </div>
+        )}
+
+        <div className="card pad">
+          <div className="miniInfo">
+            <Icon name="storage" />
+            <span className="k">存储</span>
+            <span className="v good">{health?.ok ? "D1 / KV" : "checking"}</span>
+          </div>
+          <div className="miniInfo">
+            <Icon name="caption" />
+            <span className="k">抓取服务</span>
+            <span className={capabilities?.serviceAvailable ? "v good" : "v"}>{capabilities?.serviceAvailable ? "在线" : "off"}</span>
+          </div>
+        </div>
       </aside>
 
-      <section className="workspaceMain">
-        <CommandPanel
-          youtubeUrl={youtubeUrl}
-          generationRequest={generationRequest}
-          captionMode={captionMode}
-          provider={provider}
-          tone={tone}
-          serviceAvailable={Boolean(capabilities?.serviceAvailable)}
-          deepseekAvailable={Boolean(capabilities?.deepseekAvailable)}
-          isGenerating={isGenerating}
-          onUrl={setYoutubeUrl}
-          onRequirement={setGenerationRequest}
-          onCaptionMode={setCaptionMode}
-          onProvider={setProvider}
-          onTone={setTone}
-          outputLang={outputLang}
-          onOutputLang={setOutputLang}
-          pipelineMode={pipelineMode}
-          onPipelineMode={setPipelineMode}
-          langChoice={langChoice}
-          availableLanguages={availableLanguages}
-          langStatus={langStatus}
-          onLangChoice={setLangChoice}
-          turnstileSiteKey={capabilities?.turnstileSiteKey ?? null}
-          turnstileResetKey={turnstileResetKey}
-          onTurnstileToken={setTurnstileToken}
-          onGenerate={generate}
-        />
-        {error && (
-          <ErrorPanel
-            error={error}
-            savedPartial={savedPartial}
-            serviceAvailable={Boolean(capabilities?.serviceAvailable)}
-            onService={() => setCaptionMode("service")}
-            onFixture={() => setCaptionMode("fixture")}
-            onRestore={restorePartial}
+      <div className={mainClass}>
+        {phase === "compose" && <ComposeCard command={commandProps} onGenerate={generate} />}
+
+        {phase !== "compose" && (
+          <SummaryBar
+            youtubeUrl={youtubeUrl}
+            captionMode={captionMode}
+            provider={provider}
+            tone={tone}
+            pipelineMode={pipelineMode}
+            onClick={() => setComposeOpen(true)}
           />
         )}
-        {score && <ScorePanel score={score} disabled={isGenerating} onRegenerate={generate} />}
-        <ArticleStudio markdown={markdown} status={status} jobId={jobId} sections={sections} summaries={summaries} onSummary={loadFiveWOneH} />
-      </section>
-    </div>
+
+        {phase === "generating" && !showStudioLayout && (
+          <Theater
+            startedAt={startedAt}
+            stepIndex={stepIndex}
+            errored={errored}
+            erroredStep={erroredStep}
+            sourceAudit={sourceAudit}
+            transcriptPreview={transcriptPreview}
+            transcriptTokens={transcriptTokens}
+            pipelineStage={pipelineStage}
+            error={error}
+            revealTranscript={revealTranscript}
+            onToggleReveal={() => setRevealTranscript((v) => !v)}
+            savedPartial={savedPartial}
+            serviceAvailable={Boolean(capabilities?.serviceAvailable)}
+            onRetryService={() => {
+              setCaptionMode("service");
+              notify("已切换香港服务，重新生成");
+              generate();
+            }}
+            onRetryFixture={() => {
+              setCaptionMode("fixture");
+              notify("已退回示例字幕，重新生成");
+              generate();
+            }}
+            onRestore={restorePartial}
+            onEditForm={newReport}
+          />
+        )}
+
+        {showStudioLayout && (
+          <>
+            <ProgressStrip stepIndex={stepIndex} done={phase === "reading"} startedAt={startedAt} />
+            {score && (
+              <ScoreStrip
+                score={score}
+                showSuggest={showSuggest}
+                onToggleSuggest={() => setShowSuggest((v) => !v)}
+                onRegenerate={generate}
+                disabled={isGenerating}
+              />
+            )}
+            {showSuggest && score && score.suggestions.length > 0 && <SuggestPop suggestions={score.suggestions} />}
+            {error && markdown && (
+              <ErrorStrip
+                error={error}
+                savedPartial={savedPartial}
+                serviceAvailable={Boolean(capabilities?.serviceAvailable)}
+                onRestore={restorePartial}
+                onRetryService={() => {
+                  setCaptionMode("service");
+                  notify("已切换香港服务，重新生成");
+                  generate();
+                }}
+                onRetryFixture={() => {
+                  setCaptionMode("fixture");
+                  notify("已退回示例字幕，重新生成");
+                  generate();
+                }}
+                onEditForm={newReport}
+              />
+            )}
+
+            <div className="readBody">
+              <div className="readMain">
+                <Studio
+                  markdown={markdown}
+                  status={status}
+                  jobId={jobId}
+                  working={isGenerating}
+                  notify={notify}
+                  onNew={newReport}
+                />
+              </div>
+              <div className="readSide">
+                <SideFiveW sections={sections} summaries={summaries} fivewOpen={fivewOpen} onToggle={toggleFiveW} />
+                <SideAudit source={sourceAudit} />
+                {phase === "reading" && (requirements || profile) && (
+                  <SideUnderstanding requirements={requirements} profile={profile} transcriptTokens={transcriptTokens} />
+                )}
+                {phase === "reading" && transcriptPreview && (
+                  <SideTranscript preview={transcriptPreview} segmentCount={sourceAudit?.kind === "transcript" ? sourceAudit.stats.segmentCount : null} />
+                )}
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+
+      {composeOpen && (
+        <ComposeOverlay
+          command={commandProps}
+          onClose={() => setComposeOpen(false)}
+          onApply={() => {
+            setComposeOpen(false);
+            generate();
+          }}
+        />
+      )}
+    </section>
   );
 }
 
-function CommandPanel(props: {
+// —— 命令字段（compose 卡片与覆盖层共用） ——
+type CommandProps = {
   youtubeUrl: string;
   generationRequest: string;
   captionMode: CaptionMode;
@@ -514,38 +772,31 @@ function CommandPanel(props: {
   turnstileSiteKey: string | null;
   turnstileResetKey: number;
   onTurnstileToken: (token: string | null) => void;
-  onGenerate: () => void;
-}) {
-  const realLangs = props.availableLanguages.filter((l) => l.kind !== "auto-translated");
-  const translated = props.availableLanguages.filter((l) => l.kind === "auto-translated");
+};
+
+function CommandFields({ command, submitLabel, onSubmit }: { command: CommandProps; submitLabel: string; onSubmit: () => void }) {
+  const realLangs = command.availableLanguages.filter((l) => l.kind !== "auto-translated");
+  const translated = command.availableLanguages.filter((l) => l.kind === "auto-translated");
   const langHint = {
     idle: "输入链接后自动检测",
     loading: "检测中…",
-    done: `${props.availableLanguages.length} 种可用`,
+    done: `${command.availableLanguages.length} 种可用`,
     none: "未检测到字幕"
-  }[props.langStatus];
+  }[command.langStatus];
   const modes: Array<{ value: CaptionMode; label: string; desc: string; disabled?: boolean }> = [
-    {
-      value: "auto",
-      label: "自动（推荐）",
-      desc: "优先用香港服务抓真实字幕；失败则回退 Gemini 直接理解视频。"
-    },
+    { value: "auto", label: "自动（推荐）", desc: "优先用香港服务抓真实字幕；失败则回退 Gemini 直接理解视频。" },
     {
       value: "service",
       label: "香港服务",
       desc: "经香港服务器 + ISP 代理抓真实字幕，适用任意有字幕的视频。首次较慢，之后走 7 天缓存。",
-      disabled: !props.serviceAvailable
+      disabled: !command.serviceAvailable
     },
-    {
-      value: "fixture",
-      label: "示例字幕",
-      desc: "内置演示视频的字幕，离线可用、最快，用于稳定演示。"
-    }
+    { value: "fixture", label: "示例字幕", desc: "内置演示视频的字幕，离线可用、最快，用于稳定演示。" }
   ];
-  const activeMode = modes.find((mode) => mode.value === props.captionMode) ?? modes[0];
+  const activeMode = modes.find((mode) => mode.value === command.captionMode) ?? modes[0];
   const providers: Array<{ value: LlmProvider; label: string; disabled?: boolean }> = [
     { value: "gemini", label: "Gemini" },
-    { value: "deepseek", label: "DeepSeek", disabled: !props.deepseekAvailable }
+    { value: "deepseek", label: "DeepSeek", disabled: !command.deepseekAvailable }
   ];
   const tones: Array<{ value: ToneLevel; label: string }> = [
     { value: "rigorous", label: "严谨" },
@@ -555,61 +806,41 @@ function CommandPanel(props: {
   const outputLangs = ["中文", "English", "日本語", "한국어", "Español", "Français", "Deutsch"];
 
   return (
-    <section className="commandPanel" aria-label="Generation command">
-      <div className="fieldBlock urlField">
-        <label htmlFor="youtube-url">YouTube URL</label>
-        <input
-          id="youtube-url"
-          name="youtubeUrl"
-          type="url"
-          value={props.youtubeUrl}
-          onInput={(event) => props.onUrl(event.currentTarget.value)}
-        />
+    <>
+      <div className="fieldBlock">
+        <label htmlFor="youtube-url">YouTube 链接</label>
+        <input className="inp" id="youtube-url" name="youtubeUrl" type="url" value={command.youtubeUrl} onInput={(event) => command.onUrl(event.currentTarget.value)} />
       </div>
       <div className="fieldBlock">
         <label htmlFor="generation-request">生成要求（自由文本，自动注入并做安全隔离）</label>
-        <textarea
-          id="generation-request"
-          name="generationRequest"
-          value={props.generationRequest}
-          onInput={(event) => props.onRequirement(event.currentTarget.value)}
-        />
+        <textarea className="ta" id="generation-request" name="generationRequest" value={command.generationRequest} onInput={(event) => command.onRequirement(event.currentTarget.value)} />
       </div>
+
       <div className="optionGrid">
-        <div className="optionGroup" role="group" aria-label="字幕模式">
-          <span className="optionLabel">字幕来源</span>
+        <div className="optionGroup wide" role="group" aria-label="字幕来源">
+          <span className="optLabel">字幕来源</span>
           <div className="segmented">
             {modes.map((mode) => (
-              <button
-                key={mode.value}
-                type="button"
-                className={props.captionMode === mode.value ? "modeButton active" : "modeButton"}
-                disabled={mode.disabled}
-                onClick={() => props.onCaptionMode(mode.value)}
-              >
+              <button key={mode.value} type="button" className={command.captionMode === mode.value ? "segBtn active" : "segBtn"} disabled={mode.disabled} onClick={() => command.onCaptionMode(mode.value)}>
                 {mode.label}
               </button>
             ))}
           </div>
-          <span className="optionDesc">{activeMode.desc}</span>
+          <span className="optDesc">{activeMode.desc}</span>
         </div>
+
         <div className="optionGroup">
-          <span className="optionLabel">字幕语言 <span className="optionHint">{langHint}</span></span>
-          <select
-            id="caption-lang"
-            name="captionLang"
-            aria-label="字幕语言"
-            className="langSelect"
-            value={props.langChoice}
-            disabled={props.langStatus === "loading"}
-            onChange={(event) => props.onLangChoice(event.currentTarget.value)}
-          >
+          <span className="optLabel">
+            字幕语言 <span className="optHint">{langHint}</span>
+          </span>
+          <select className="sel" aria-label="字幕语言" value={command.langChoice} disabled={command.langStatus === "loading"} onChange={(event) => command.onLangChoice(event.currentTarget.value)}>
             <option value="">自动（最佳）</option>
             {realLangs.length > 0 && (
               <optgroup label="字幕">
                 {realLangs.map((lang) => (
                   <option key={lang.code} value={lang.code}>
-                    {lang.name}（{lang.code}{lang.kind === "auto" ? " · 自动" : ""}）
+                    {lang.name}（{lang.code}
+                    {lang.kind === "auto" ? " · 自动" : ""}）
                   </option>
                 ))}
               </optgroup>
@@ -625,47 +856,38 @@ function CommandPanel(props: {
             )}
           </select>
         </div>
+
         <div className="optionGroup" role="group" aria-label="模型">
-          <span className="optionLabel">模型 <span className="optionHint">Gemini 没额度可切 DeepSeek</span></span>
+          <span className="optLabel">
+            模型 <span className="optHint">Gemini 没额度可切 DeepSeek</span>
+          </span>
           <div className="segmented">
             {providers.map((item) => (
-              <button
-                key={item.value}
-                type="button"
-                className={props.provider === item.value ? "modeButton active" : "modeButton"}
-                disabled={item.disabled}
-                onClick={() => props.onProvider(item.value)}
-              >
+              <button key={item.value} type="button" className={command.provider === item.value ? "segBtn active" : "segBtn"} disabled={item.disabled} onClick={() => command.onProvider(item.value)}>
                 {item.label}
               </button>
             ))}
           </div>
         </div>
+
         <div className="optionGroup" role="group" aria-label="文风档位">
-          <span className="optionLabel">文风档位 <span className="optionHint">temperature</span></span>
+          <span className="optLabel">
+            文风档位 <span className="optHint">temperature</span>
+          </span>
           <div className="segmented">
             {tones.map((item) => (
-              <button
-                key={item.value}
-                type="button"
-                className={props.tone === item.value ? "modeButton active" : "modeButton"}
-                onClick={() => props.onTone(item.value)}
-              >
+              <button key={item.value} type="button" className={command.tone === item.value ? "segBtn active" : "segBtn"} onClick={() => command.onTone(item.value)}>
                 {item.label}
               </button>
             ))}
           </div>
         </div>
+
         <div className="optionGroup">
-          <span className="optionLabel">输出语言 <span className="optionHint">要求里指定其他语言可覆盖</span></span>
-          <select
-            id="output-lang"
-            name="outputLang"
-            aria-label="输出语言"
-            className="langSelect"
-            value={props.outputLang}
-            onChange={(event) => props.onOutputLang(event.currentTarget.value)}
-          >
+          <span className="optLabel">
+            输出语言 <span className="optHint">要求里可覆盖</span>
+          </span>
+          <select className="sel" aria-label="输出语言" value={command.outputLang} onChange={(event) => command.onOutputLang(event.currentTarget.value)}>
             {outputLangs.map((lang) => (
               <option key={lang} value={lang}>
                 {lang}
@@ -673,38 +895,68 @@ function CommandPanel(props: {
             ))}
           </select>
         </div>
-        <div className="optionGroup" role="group" aria-label="精读模式">
-          <span className="optionLabel">精读模式 <span className="optionHint">较长视频生效</span></span>
+
+        <div className="optionGroup wide" role="group" aria-label="精读模式">
+          <span className="optLabel">
+            精读模式 <span className="optHint">较长视频生效</span>
+          </span>
           <div className="segmented">
-            <button
-              type="button"
-              className={props.pipelineMode === "quick" ? "modeButton active" : "modeButton"}
-              onClick={() => props.onPipelineMode("quick")}
-            >
+            <button type="button" className={command.pipelineMode === "quick" ? "segBtn active" : "segBtn"} onClick={() => command.onPipelineMode("quick")}>
               快速概览
             </button>
-            <button
-              type="button"
-              className={props.pipelineMode === "deep" ? "modeButton active" : "modeButton"}
-              onClick={() => props.onPipelineMode("deep")}
-            >
+            <button type="button" className={command.pipelineMode === "deep" ? "segBtn active" : "segBtn"} onClick={() => command.onPipelineMode("deep")}>
               深度精读
             </button>
           </div>
-          <span className="optionDesc">
-            {props.pipelineMode === "deep"
-              ? "逐片串行精读、维护累积笔记，跨片连贯更保真——较慢。"
-              : "分片并行抓要点，快；超长视频默认即可。"}
-          </span>
+          <span className="optDesc">{command.pipelineMode === "deep" ? "逐片串行精读、维护累积笔记，跨片连贯更保真——较慢。" : "分片并行抓要点，快；超长视频默认即可。"}</span>
         </div>
       </div>
+
       <div className="actionBlock">
-        <TurnstileWidget sitekey={props.turnstileSiteKey} onToken={props.onTurnstileToken} resetKey={props.turnstileResetKey} />
-        <button className="primaryAction" type="button" disabled={props.isGenerating} onClick={props.onGenerate}>
-          <Icon name="spark" /> {props.isGenerating ? "生成中" : "生成文章"}
+        <div className="actionLeft">
+          <TurnstileWidget sitekey={command.turnstileSiteKey} onToken={command.onTurnstileToken} resetKey={command.turnstileResetKey} />
+        </div>
+        <button className="primaryBtn" type="button" disabled={command.isGenerating} onClick={onSubmit}>
+          <Icon name="spark" /> {command.isGenerating ? "生成中" : submitLabel}
         </button>
       </div>
-    </section>
+    </>
+  );
+}
+
+function ComposeCard({ command, onGenerate }: { command: CommandProps; onGenerate: () => void }) {
+  return (
+    <div className="composeWrap">
+      <div className="composeHero">
+        <h1>把字幕，生成一份报告</h1>
+        <p>粘贴 YouTube 链接，设定要求与文风，Lede 会全程透明地为你抓取、理解并撰写。</p>
+      </div>
+      <section className="card pad">
+        <CommandFields command={command} submitLabel="生成报告" onSubmit={onGenerate} />
+      </section>
+    </div>
+  );
+}
+
+function ComposeOverlay({ command, onClose, onApply }: { command: CommandProps; onClose: () => void; onApply: () => void }) {
+  return (
+    <div
+      className="backdrop show"
+      style={{ alignItems: "flex-start" }}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div className="card pad" style={{ width: "780px", maxWidth: "92vw", marginTop: "74px", animation: "fadeUp .3s var(--ease)" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px" }}>
+          <strong style={{ fontFamily: "var(--font-read)", fontSize: "17px" }}>调整参数</strong>
+          <button className="closeBtn" style={{ position: "static" }} type="button" onClick={onClose}>
+            ×
+          </button>
+        </div>
+        <CommandFields command={command} submitLabel="应用并重新生成" onSubmit={onApply} />
+      </div>
+    </div>
   );
 }
 
@@ -723,15 +975,7 @@ function loadTurnstileScript(): Promise<void> {
   return turnstileScriptPromise;
 }
 
-function TurnstileWidget({
-  sitekey,
-  onToken,
-  resetKey
-}: {
-  sitekey: string | null;
-  onToken: (token: string | null) => void;
-  resetKey: number;
-}) {
+function TurnstileWidget({ sitekey, onToken, resetKey }: { sitekey: string | null; onToken: (token: string | null) => void; resetKey: number }) {
   const widgetIdRef = useRef<string | undefined>(undefined);
   const turnstile = () => (window as unknown as { turnstile?: any }).turnstile;
 
@@ -759,7 +1003,6 @@ function TurnstileWidget({
     };
   }, [sitekey]);
 
-  // Turnstile token 是一次性的：每次生成消费后 reset，拿一个全新 token，避免「已验证但复用被拒」。
   useEffect(() => {
     if (resetKey > 0 && widgetIdRef.current && turnstile()) {
       onToken(null);
@@ -767,247 +1010,538 @@ function TurnstileWidget({
     }
   }, [resetKey]);
 
-  if (!sitekey) return null;
+  if (!sitekey) {
+    return (
+      <div className="turnstile">
+        <span className="box">
+          <Icon name="check" />
+        </span>{" "}
+        人机验证已通过
+      </div>
+    );
+  }
   return (
     <div className="turnstileBlock">
-      <span className="optionLabel">人机验证</span>
+      <span className="optLabel">人机验证</span>
       <div id="turnstile-container" />
     </div>
   );
 }
 
-function StatusStack(props: {
-  health: Health | null;
-  capabilities: Capabilities | null;
-  status: string;
+function SummaryBar(props: {
+  youtubeUrl: string;
+  captionMode: CaptionMode;
+  provider: LlmProvider;
+  tone: ToneLevel;
+  pipelineMode: "quick" | "deep";
+  onClick: () => void;
+}) {
+  const sourceLabel = { auto: "自动", service: "香港服务", fixture: "示例字幕" }[props.captionMode];
+  const toneLabel = { rigorous: "严谨", balanced: "均衡", lively: "活跃" }[props.tone];
+  const shortUrl = props.youtubeUrl.replace(/^https?:\/\/(www\.)?/, "");
+  return (
+    <div className="summaryBar" onClick={props.onClick}>
+      <span className="sTitle">
+        <Icon name="doc" /> {shortUrl}
+      </span>
+      <div className="sChips">
+        <span className="sChip">
+          来源 <b>{sourceLabel}</b>
+        </span>
+        <span className="sChip">
+          模型 <b>{props.provider === "gemini" ? "Gemini" : "DeepSeek"}</b>
+        </span>
+        <span className="sChip">
+          文风 <b>{toneLabel}</b>
+        </span>
+        <span className="sChip">{props.pipelineMode === "deep" ? "深度精读" : "快速概览"}</span>
+      </div>
+      <span className="expandIc">
+        <Icon name="settings" />
+      </span>
+    </div>
+  );
+}
+
+function useElapsed(startedAt: number | null, running: boolean): string {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!running || startedAt == null) return;
+    const timer = setInterval(() => setNow(Date.now()), 100);
+    return () => clearInterval(timer);
+  }, [running, startedAt]);
+  if (startedAt == null) return "0.0";
+  return ((now - startedAt) / 1000).toFixed(1);
+}
+
+function Theater(props: {
+  startedAt: number | null;
+  stepIndex: number;
+  errored: boolean;
+  erroredStep: number;
   sourceAudit: ContentSourceAudit | null;
-  requirements: NormalizedRequirementsView | null;
   transcriptPreview: string | null;
   transcriptTokens: number | null;
   pipelineStage: PipelineStage | null;
-  lastSeq: number;
+  error: AppErrorView | null;
+  revealTranscript: boolean;
+  onToggleReveal: () => void;
   savedPartial: SavedPartial | null;
+  serviceAvailable: boolean;
+  onRetryService: () => void;
+  onRetryFixture: () => void;
   onRestore: (partial: SavedPartial) => void;
+  onEditForm: () => void;
 }) {
+  const elapsed = useElapsed(props.startedAt, !props.errored);
   return (
-    <div className="statusStack">
-      <InfoRow icon="pulse" label="生成状态" value={props.status} />
-      <PipelineProgress stage={props.pipelineStage} />
-      <RequirementPanel requirements={props.requirements} />
-      <SourceAuditPanel source={props.sourceAudit} />
-      {props.transcriptPreview && (
-        <div className="sourceAuditPanel">
-          <span className="optionLabel">
-            字幕原文（{props.transcriptPreview.length} 字
-            {props.transcriptTokens != null && ` · 约 ${props.transcriptTokens.toLocaleString()} token · ${routeTierLabel(props.transcriptTokens)}`}
-            · 可滚动）
-          </span>
-          <pre className="transcriptPreview">{props.transcriptPreview}</pre>
-        </div>
-      )}
-      <InfoRow icon="storage" label="存储" value={props.health?.ok ? "D1 / KV ready" : "checking"} />
-      <InfoRow icon="caption" label="抓取服务" value={props.capabilities?.serviceAvailable ? "在线" : "off"} />
-      <InfoRow icon="sequence" label="Last seq" value={String(props.lastSeq)} />
-      {props.savedPartial && (
-        <button className="restoreButton" type="button" onClick={() => props.onRestore(props.savedPartial!)}>
-          <Icon name="restore" /> 恢复上次 partial
-        </button>
-      )}
-    </div>
-  );
-}
-
-// 与后端 estimateTokens 阈值对应：直观显示这段字幕会走哪一档（方便排查）。
-function routeTierLabel(tokens: number): string {
-  if (tokens <= 1200) return "单次生成";
-  if (tokens <= 12000) return "整篇 Plan→写作";
-  return "Map 分片精读";
-}
-
-function PipelineProgress({ stage }: { stage: PipelineStage | null }) {
-  if (!stage) return null;
-  const steps: Array<{ key: string; label: string }> = [
-    { key: "distill", label: "理解要求" },
-    { key: "chunk", label: "切分字幕" },
-    { key: "map", label: "提炼要点" },
-    { key: "plan", label: "规划结构" },
-    { key: "write", label: "逐段写作" },
-    { key: "judge", label: "质量自检" }
-  ];
-  const currentIdx = steps.findIndex((s) => s.key === stage.stage);
-  const detail =
-    (stage.stage === "map" || stage.stage === "write") && stage.total
-      ? ` ${stage.done ?? 0}/${stage.total}`
-      : "";
-  const text = `${steps[currentIdx]?.label ?? stage.stage}${detail}` + (stage.label ? ` · ${stage.label}` : "");
-
-  return (
-    <div className="sourceAuditPanel">
-      <span className="optionLabel">生成管线</span>
-      <div className="pipelineSteps">
-        {steps.map((s, i) => (
-          <span key={s.key} className={i < currentIdx ? "pipeStep done" : i === currentIdx ? "pipeStep active" : "pipeStep"}>
-            {s.label}
-          </span>
+    <div className="theater">
+      <div className="theaterHead">
+        <h2>正在生成报告</h2>
+        <span className="elapsed">{props.errored ? "已中断" : `${elapsed}s`}</span>
+      </div>
+      <div className="timeline">
+        {TIMELINE.slice(0, WRITE_IDX).map((step, i) => (
+          <TimelineStep key={step.key} step={step} i={i} {...props} />
         ))}
       </div>
-      <InfoRow icon="spark" label="当前" value={text} />
     </div>
   );
 }
 
-function RequirementPanel({ requirements }: { requirements: NormalizedRequirementsView | null }) {
-  if (!requirements) return null;
-  const riskLabel = { low: "正常", medium: "可疑", high: "高风险已隔离" }[requirements.riskLevel];
-  return (
-    <div className="sourceAuditPanel">
-      <InfoRow icon="spark" label="用户要求" value={requirements.userRequirement || "（未填，用默认）"} />
-      <InfoRow icon="lock" label="安全风险" value={riskLabel} />
-      {requirements.rejectedRequests.length > 0 && (
-        <InfoRow icon="sequence" label="已隔离指令" value={String(requirements.rejectedRequests.length)} />
-      )}
-    </div>
-  );
-}
+function TimelineStep(props: {
+  step: { key: string; label: string };
+  i: number;
+  stepIndex: number;
+  errored: boolean;
+  erroredStep: number;
+  sourceAudit: ContentSourceAudit | null;
+  transcriptPreview: string | null;
+  transcriptTokens: number | null;
+  pipelineStage: PipelineStage | null;
+  error: AppErrorView | null;
+  revealTranscript: boolean;
+  onToggleReveal: () => void;
+  savedPartial: SavedPartial | null;
+  serviceAvailable: boolean;
+  onRetryService: () => void;
+  onRetryFixture: () => void;
+  onRestore: (partial: SavedPartial) => void;
+  onEditForm: () => void;
+}) {
+  const { step, i } = props;
+  const isErr = props.errored && i === props.erroredStep;
+  const state = isErr ? "error" : props.stepIndex > i ? "done" : props.stepIndex === i ? "active" : "pending";
+  const audit = props.sourceAudit?.kind === "transcript" ? props.sourceAudit : null;
 
-function SourceAuditPanel({ source }: { source: ContentSourceAudit | null }) {
-  if (!source) return <InfoRow icon="caption" label="内容来源" value="pending" />;
+  let detail: ComponentChildren = null;
+  if (step.key === "auth" && state !== "pending") {
+    detail = <div className="tlDetail">Turnstile 与限流配额校验</div>;
+  }
+  if (step.key === "connect") {
+    const list: ProviderAttempt[] =
+      audit?.attempts ?? (props.sourceAudit?.kind === "video_understanding" ? props.sourceAudit.fallbackFrom.attempts ?? [] : []);
+    detail = (
+      <div className="attemptRow">
+        {list.length > 0 ? (
+          list.map((a, idx) => <span key={idx} className={`attemptPill ${a.status === "success" ? "ok" : a.status === "failed" ? "fail" : "skip"}`}>{a.id} · {a.status}</span>)
+        ) : (
+          <span className={`attemptPill ${state === "pending" ? "skip" : "ok"}`}>抓取链路 · {state === "pending" ? "…" : "连接中"}</span>
+        )}
+      </div>
+    );
+  }
+  if (step.key === "fetch" && !isErr) {
+    if (state !== "pending" && audit) {
+      detail = (
+        <>
+          <div className="auditChips">
+            <span className="auditChip">方法 <b>{formatMethod(audit.method)}</b></span>
+            <span className="auditChip">传输 <b>{formatTransport(audit.transport)}</b></span>
+            <span className="auditChip">语言 <b>{audit.language}</b></span>
+            <span className="auditChip">片段/字符 <b>{audit.stats.segmentCount} / {audit.stats.charCount}</b></span>
+            {props.transcriptTokens != null && <span className="auditChip">约 <b>{props.transcriptTokens.toLocaleString()} token</b> · {routeTierLabel(props.transcriptTokens)}</span>}
+          </div>
+          {props.transcriptPreview && (
+            <>
+              <button className="revealBtn" type="button" onClick={props.onToggleReveal}>
+                <Icon name={props.revealTranscript ? "chevron" : "chevronR"} /> {props.revealTranscript ? "收起" : "查看"}字幕原文
+              </button>
+              {props.revealTranscript && <pre className="transcriptPrev">{props.transcriptPreview}</pre>}
+            </>
+          )}
+        </>
+      );
+    }
+  }
+  if (step.key === "map" && state !== "pending" && props.pipelineStage?.stage === "map" && props.pipelineStage.total) {
+    detail = <div className="tlDetail">并行提炼 {props.pipelineStage.done ?? 0} / {props.pipelineStage.total} 分片要点</div>;
+  }
 
-  if (source.kind === "video_understanding") {
-    return (
-      <div className="sourceAuditPanel">
-        <InfoRow icon="spark" label="内容来源" value="Gemini 视频理解" />
-        <InfoRow icon="caption" label="原始字幕" value="否" />
-        <InfoRow icon="sequence" label="触发原因" value={source.fallbackFrom.errorCode} />
-        <InfoRow icon="sequence" label="尝试链路" value={String(source.fallbackFrom.attempts?.length ?? 0)} />
-        <InfoRow icon="settings" label="请求模式" value={source.fallbackFrom.requestedCaptionMode} />
-        <InfoRow icon="proxy" label="传输路径" value={formatTransport(source.transport)} />
-        <InfoRow icon="storage" label="视频 ID" value={source.videoId} />
+  // 出错步：无论落在哪一步，都覆盖渲染错误卡——降级按钮仅对抓取类错误显示，「返回表单」始终可用。
+  if (isErr && props.error) {
+    const downgradeable = canDowngradeError(props.error.code);
+    detail = (
+      <div className="tlError">
+        <strong>{props.error.code}</strong>
+        <p>{props.error.message}</p>
+        <div className="acts">
+          <button type="button" onClick={props.onEditForm}>返回表单重新填写</button>
+          {downgradeable && props.serviceAvailable && <button type="button" onClick={props.onRetryService}>改用香港服务</button>}
+          {downgradeable && <button type="button" onClick={props.onRetryFixture}>退回示例字幕</button>}
+          {props.savedPartial && <button type="button" onClick={() => props.onRestore(props.savedPartial!)}>恢复 partial</button>}
+        </div>
       </div>
     );
   }
 
+  const node =
+    state === "done" ? <Icon name="check" /> : state === "error" ? "!" : state === "active" ? <span className="spinner" /> : i + 1;
+  const right =
+    state === "active" ? null : state === "done" ? <span className="tlTime">✓</span> : null;
+
   return (
-    <div className="sourceAuditPanel">
-      <InfoRow icon="caption" label="内容来源" value="字幕" />
-      <InfoRow icon="sequence" label="字幕方法" value={formatMethod(source.method)} />
-      <InfoRow icon="proxy" label="传输路径" value={formatTransport(source.transport)} />
-      <InfoRow icon="caption" label="原始字幕" value="是" />
-      <InfoRow icon="lock" label="登录态" value={source.authenticated ? "是" : "否"} />
-      <InfoRow icon="storage" label="语言" value={source.language} />
-      <InfoRow icon="sequence" label="片段 / 字符" value={`${source.stats.segmentCount} / ${source.stats.charCount}`} />
-      <InfoRow icon="sequence" label="尝试链路" value={String(source.attempts?.length ?? 0)} />
+    <div className={`tlStep ${state}`}>
+      <div className="tlNode">{node}</div>
+      <div className="tlBody">
+        <span className="tlLabel">{step.label}</span>
+        {detail}
+      </div>
+      <div>{right}</div>
     </div>
   );
 }
 
-function SectionList({ sections, onSummary }: { sections: SectionSummary[]; onSummary: (sectionId: string) => void }) {
+function ProgressStrip({ stepIndex, done, startedAt }: { stepIndex: number; done: boolean; startedAt: number | null }) {
+  const elapsed = useElapsed(startedAt, !done);
   return (
-    <div className="railSection sectionRail">
-      <span className="railLabel">Sections</span>
-      {sections.map((section) => (
-        <button className="sectionRow" key={section.id} type="button" onClick={() => onSummary(section.id)}>
-          <span>{String(section.idx + 1).padStart(2, "0")}</span>
-          <strong>{section.title}</strong>
-        </button>
-      ))}
+    <div className="progressStrip">
+      <div className="stripSteps">
+        {TIMELINE.map((step, i) => {
+          const st = done || stepIndex > i ? "done" : stepIndex === i ? "active" : "";
+          return (
+            <Fragment key={step.key}>
+              <span className={`stripStep ${st}`}>
+                <span className="sd" />
+                {step.label}
+              </span>
+              {i < TIMELINE.length - 1 && <span className="arrow">›</span>}
+            </Fragment>
+          );
+        })}
+      </div>
+      <span className="stripState">{done ? "✓ 完成" : `逐段写作中… ${elapsed}s`}</span>
     </div>
   );
 }
 
-function ScorePanel({ score, disabled, onRegenerate }: { score: ArticleScore; disabled: boolean; onRegenerate: () => void }) {
-  const tone = score.overall >= 80 ? "good" : score.overall >= 60 ? "warn" : "bad";
+function ScoreStrip({ score, showSuggest, onToggleSuggest, onRegenerate, disabled }: { score: ArticleScore; showSuggest: boolean; onToggleSuggest: () => void; onRegenerate: () => void; disabled: boolean }) {
+  const circumference = 2 * Math.PI * 24;
+  const [offset, setOffset] = useState(circumference);
+  const [widths, setWidths] = useState<number[]>(() => score.dimensions.map(() => 0));
+
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => {
+      setOffset(circumference * (1 - score.overall / 100));
+      setWidths(score.dimensions.map((d) => d.score));
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [score]);
+
   return (
-    <section className="scorePanel">
-      <div className="scoreHead">
-        <div className={`scoreOverall ${tone}`}>
-          <strong>{score.overall}</strong>
-          <span>质量自检</span>
-        </div>
-        <div className="scoreDims">
-          {score.dimensions.map((d) => (
-            <div className="scoreDim" key={d.name}>
-              <div className="scoreDimTop">
-                <span>{d.name}</span>
-                <span className="scoreDimVal">{d.score}</span>
-              </div>
-              <div className="scoreBar">
-                <div className="scoreBarFill" style={{ width: `${d.score}%` }} />
-              </div>
-              <p className="scoreReason">{d.reason}</p>
-            </div>
-          ))}
-        </div>
-        <button className="primaryAction" type="button" disabled={disabled} onClick={onRegenerate}>
+    <div className="scoreStrip">
+      <div className="scoreRing">
+        <svg viewBox="0 0 54 54">
+          <circle cx="27" cy="27" r="24" stroke="rgba(255,255,255,.08)" stroke-width="5" fill="none" />
+          <circle
+            cx="27"
+            cy="27"
+            r="24"
+            stroke="url(#scoreGrad)"
+            stroke-width="5"
+            fill="none"
+            stroke-linecap="round"
+            stroke-dasharray={circumference}
+            stroke-dashoffset={offset}
+            style={{ transition: "stroke-dashoffset 1s var(--ease)" }}
+          />
+          <defs>
+            <linearGradient id="scoreGrad" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#10b981" />
+              <stop offset="1" stop-color="#3ddc97" />
+            </linearGradient>
+          </defs>
+        </svg>
+        <span className="num">{score.overall}</span>
+      </div>
+      <div className="scoreMeters">
+        {score.dimensions.map((d, i) => (
+          <div className="meter" key={d.name} title={d.reason}>
+            <span className="ml">{d.name}</span>
+            <span className="track">
+              <span className="fill" style={{ width: `${widths[i] ?? 0}%` }} />
+            </span>
+            <span className="mv">{d.score}</span>
+          </div>
+        ))}
+      </div>
+      <div className="scoreActions">
+        {score.suggestions.length > 0 && (
+          <button className="suggestBtn" type="button" onClick={onToggleSuggest}>
+            <Icon name="bulb" /> 建议 {score.suggestions.length}
+          </button>
+        )}
+        <button className="miniBtn" type="button" disabled={disabled} onClick={onRegenerate}>
           <Icon name="restore" /> 重新生成
         </button>
       </div>
-      {score.suggestions.length > 0 && (
-        <ul className="scoreSuggestions">
-          {score.suggestions.map((s, i) => (
-            <li key={i}>{s}</li>
-          ))}
-        </ul>
-      )}
+    </div>
+  );
+}
+
+function SuggestPop({ suggestions }: { suggestions: string[] }) {
+  return (
+    <div className="suggestPop">
+      <ul>
+        {suggestions.map((s, i) => (
+          <li key={i}>
+            <Icon name="bulb" /> {s}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function ErrorStrip(props: {
+  error: AppErrorView;
+  savedPartial: SavedPartial | null;
+  serviceAvailable: boolean;
+  onRestore: (p: SavedPartial) => void;
+  onRetryService: () => void;
+  onRetryFixture: () => void;
+  onEditForm: () => void;
+}) {
+  const downgradeable = canDowngradeError(props.error.code);
+  return (
+    <div className="tlError" style={{ marginBottom: "13px" }}>
+      <strong>{props.error.code}</strong>
+      <p>{props.error.message}</p>
+      <div className="acts">
+        <button type="button" onClick={props.onEditForm}>返回表单重新填写</button>
+        {downgradeable && props.serviceAvailable && <button type="button" onClick={props.onRetryService}>改用香港服务</button>}
+        {downgradeable && <button type="button" onClick={props.onRetryFixture}>退回示例字幕</button>}
+        {props.savedPartial && <button type="button" onClick={() => props.onRestore(props.savedPartial!)}>恢复 partial</button>}
+      </div>
+    </div>
+  );
+}
+
+function Studio({ markdown, status, jobId, working, notify, onNew }: { markdown: string; status: string; jobId: string | null; working: boolean; notify: Notify; onNew: () => void }) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (working && scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+  }, [markdown, working]);
+
+  function copyId() {
+    if (!jobId) return;
+    navigator.clipboard?.writeText(jobId).then(() => notify("Job ID 已复制"));
+  }
+  function download() {
+    if (!markdown) return;
+    const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${jobId ?? "lede"}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+    notify("开始下载 Markdown");
+  }
+
+  return (
+    <section className="studio">
+      <div className="studioTop">
+        <div className="tabState">
+          <span className="paperTag">报告</span>
+          <span className={working ? "stateDot work" : "stateDot"}>{working ? "流式写作中" : `已完成 · ${status}`}</span>
+        </div>
+        <div className="studioActions">
+          <span>Job ID: {jobId ?? "pending"}</span>
+          <button className="miniBtn" type="button" onClick={copyId}>
+            <Icon name="copy" /> 复制
+          </button>
+          <button className="miniBtn" type="button" onClick={download}>
+            <Icon name="download" /> 下载
+          </button>
+          <button className="miniBtn" type="button" onClick={onNew}>
+            <Icon name="spark" /> 新建
+          </button>
+        </div>
+      </div>
+      <div className="paperScroll" ref={scrollRef}>
+        <div className="paper">
+          {markdown ? (
+            <>
+              <div dangerouslySetInnerHTML={{ __html: markdownToSafeHtml(markdown) }} />
+              {working && <span className="streamCursor" aria-label="生成中" />}
+            </>
+          ) : (
+            <div className="emptyState">
+              <div className="bigMark">
+                <span className="bm">L</span>
+              </div>
+              <h1>把字幕锻造成可读的深度报告</h1>
+              <p>粘贴 YouTube 链接，选择字幕来源，Lede 会全程透明地抓取、理解并以流式写作成稿。完成后每章 5W1H 会固定在右侧。</p>
+            </div>
+          )}
+        </div>
+      </div>
     </section>
   );
 }
 
-function ArticleStudio(props: {
-  markdown: string;
-  status: string;
-  jobId: string | null;
-  sections: SectionSummary[];
-  summaries: Record<string, FiveWOneH>;
-  onSummary: (sectionId: string) => void;
-}) {
+function SideFiveW({ sections, summaries, fivewOpen, onToggle }: { sections: SectionSummary[]; summaries: Record<string, FiveWOneH>; fivewOpen: string | null; onToggle: (id: string) => void }) {
   return (
-    <section className="articleStudio" aria-label="Article studio">
-      <div className="articleTop">
-        <div>
-          <span className="paperTag">作业快照</span>
-          <span className={props.status.includes("completed") ? "completeDot" : "workingDot"}>{props.status}</span>
+    <div className="sideCard grow">
+      <div className="sideHead">
+        <h3>5W1H 概览</h3>
+        <span className="badge">逐章固定</span>
+      </div>
+      {sections.length > 0 ? (
+        sections.map((section) => (
+          <div className={fivewOpen === section.id ? "fwItem open" : "fwItem"} key={section.id}>
+            <button className="fwBtn" type="button" onClick={() => onToggle(section.id)}>
+              <span>{section.title}</span>
+              <Icon name={fivewOpen === section.id ? "chevron" : "chevronR"} />
+            </button>
+            {fivewOpen === section.id && summaries[section.id] && <SummaryGrid summary={summaries[section.id]} />}
+          </div>
+        ))
+      ) : (
+        <p style={{ fontSize: "12px", color: "var(--faint)", lineHeight: 1.6 }}>章节拆解完成后，每一章的 5W1H 会固定显示在这里。</p>
+      )}
+    </div>
+  );
+}
+
+function SideAudit({ source }: { source: ContentSourceAudit | null }) {
+  if (!source) {
+    return (
+      <div className="sideCard quiet">
+        <div className="sideHead">
+          <h3>来源审计</h3>
+          <span className="badge">pending</span>
         </div>
-        <div className="articleActions">
-          <span>Job ID: {props.jobId ?? "pending"}</span>
-          <button type="button"><Icon name="copy" /> 复制 ID</button>
-          <button type="button"><Icon name="download" /> 下载</button>
+        <div className="dRow">
+          <Icon name="caption" />
+          <span className="k">内容来源</span>
+          <span className="v">等待抓取</span>
         </div>
       </div>
+    );
+  }
 
-      <div className="paperSurface">
-        <article className="articlePaper">
-          {props.markdown ? (
-            <div className="articleBody">
-              <div dangerouslySetInnerHTML={{ __html: markdownToSafeHtml(props.markdown) }} />
-              {!["completed", "partial", "idle"].includes(props.status) && (
-                <span className="streamCursor" aria-label="生成中" />
-              )}
-            </div>
-          ) : (
-            <div className="emptyArticle">
-              <span className="brandMark large">TF</span>
-              <h1>把字幕锻造成可读文章</h1>
-              <p>输入 YouTube 链接，选择字幕模式，然后让 Worker 以 NDJSON 流式写作。文章完成后，章节级 5W1H 会出现在右侧。</p>
-            </div>
-          )}
-        </article>
+  if (source.kind === "video_understanding") {
+    return (
+      <div className="sideCard quiet">
+        <div className="sideHead">
+          <h3>来源审计</h3>
+          <span className="badge">视频理解</span>
+        </div>
+        <div className="dRow"><Icon name="spark" /><span className="k">来源</span><span className="v">Gemini 视频理解</span></div>
+        <div className="dRow"><Icon name="caption" /><span className="k">原始字幕</span><span className="v">否</span></div>
+        <div className="dRow"><Icon name="sequence" /><span className="k">触发原因</span><span className="v">{source.fallbackFrom.errorCode}</span></div>
+        <div className="dRow"><Icon name="proxy" /><span className="k">传输</span><span className="v">{formatTransport(source.transport)}</span></div>
+        <div className="dRow"><Icon name="storage" /><span className="k">视频 ID</span><span className="v">{source.videoId}</span></div>
+      </div>
+    );
+  }
 
-        <aside className="fivePanel">
-          <h2>5W1H 概览</h2>
-          {props.sections.length === 0 && <p className="muted">生成完成后，这里会显示章节工具。</p>}
-          {props.sections.map((section) => (
-            <div className="summaryBlock" key={section.id}>
-              <button type="button" onClick={() => props.onSummary(section.id)}>
-                <span>{section.title}</span>
-                <strong>[5W1H]</strong>
-              </button>
-              {props.summaries[section.id] && <SummaryGrid summary={props.summaries[section.id]} />}
-            </div>
+  const attempts = source.attempts ?? [];
+  return (
+    <div className="sideCard quiet">
+      <div className="sideHead">
+        <h3>来源审计</h3>
+        <span className="badge">原始字幕</span>
+      </div>
+      <div className="dRow"><Icon name="caption" /><span className="k">方法</span><span className="v">{formatMethod(source.method)}</span></div>
+      <div className="dRow"><Icon name="proxy" /><span className="k">传输</span><span className="v">{formatTransport(source.transport)}</span></div>
+      <div className="dRow"><Icon name="storage" /><span className="k">语言</span><span className="v">{source.language}</span></div>
+      <div className="dRow"><Icon name="lock" /><span className="k">登录态</span><span className="v">{source.authenticated ? "是" : "否"}</span></div>
+      <div className="dRow"><Icon name="sequence" /><span className="k">片段 / 字符</span><span className="v">{source.stats.segmentCount} / {source.stats.charCount}</span></div>
+      {attempts.length > 0 && (
+        <div className="attemptList">
+          {attempts.map((a, idx) => (
+            <span key={idx} className={`attemptPill ${a.status === "success" ? "ok" : a.status === "failed" ? "fail" : "skip"}`}>{a.id} · {a.status}</span>
           ))}
-        </aside>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SideUnderstanding({ requirements, profile, transcriptTokens }: { requirements: NormalizedRequirementsView | null; profile: ContentProfileView | null; transcriptTokens: number | null }) {
+  const riskLabel = requirements ? { low: "正常", medium: "可疑", high: "高风险已隔离" }[requirements.riskLevel] : "";
+  const typeLabel: Record<string, string> = { interview: "访谈", panel: "多人讨论", monologue: "独白", lecture: "讲座", other: "其他" };
+  return (
+    <div className="sideCard quiet">
+      <div className="sideHead">
+        <h3>理解与判定</h3>
+        <span className="badge">自动</span>
       </div>
-    </section>
+      {requirements && (
+        <>
+          <div className="dRow"><Icon name="spark" /><span className="k">用户要求</span><span className="v">{requirements.userRequirement || "默认"}</span></div>
+          <div className="dRow"><Icon name="lock" /><span className="k">安全风险</span><span className={requirements.riskLevel === "low" ? "v good" : "v"}>{riskLabel}</span></div>
+          {requirements.rejectedRequests.length > 0 && (
+            <div className="dRow"><Icon name="sequence" /><span className="k">已隔离指令</span><span className="v">{requirements.rejectedRequests.length}</span></div>
+          )}
+        </>
+      )}
+      {profile && (
+        <>
+          <div className="dRow"><Icon name="spark" /><span className="k">内容类型</span><span className="v">{typeLabel[profile.contentType] ?? profile.contentType} · {profile.format === "dialogue" ? "对话体" : "报告体"}</span></div>
+          {profile.chapterCount > 0 && <div className="dRow"><Icon name="sequence" /><span className="k">章节对齐</span><span className="v">{profile.chapterCount} 个真章节</span></div>}
+        </>
+      )}
+      {transcriptTokens != null && (
+        <div className="dRow"><Icon name="storage" /><span className="k">路由档位</span><span className="v">{routeTierLabel(transcriptTokens)}</span></div>
+      )}
+      {profile?.reason && <p className="sideReason">{profile.reason}</p>}
+    </div>
+  );
+}
+
+function SideTranscript({ preview, segmentCount }: { preview: string; segmentCount: number | null }) {
+  return (
+    <div className="sideCard quiet grow">
+      <div className="sideHead">
+        <h3>字幕原文</h3>
+        <span className="badge">{segmentCount != null ? `${segmentCount} 段` : `${preview.length} 字`}</span>
+      </div>
+      <pre className="transcriptPrev">{preview}</pre>
+    </div>
+  );
+}
+
+function SummaryGrid({ summary }: { summary: FiveWOneH }) {
+  return (
+    <dl className="summaryGrid">
+      <dt>Who</dt>
+      <dd>{summary.who}</dd>
+      <dt>What</dt>
+      <dd>{summary.what}</dd>
+      <dt>When</dt>
+      <dd>{summary.when}</dd>
+      <dt>Where</dt>
+      <dd>{summary.where}</dd>
+      <dt>Why</dt>
+      <dd>{summary.why}</dd>
+      <dt>How</dt>
+      <dd>{summary.how}</dd>
+    </dl>
   );
 }
 
@@ -1027,7 +1561,7 @@ type TranscriptDebugResult = {
 };
 
 // 控制台「字幕调试」：只拉字幕、不生成文章，方便用多个视频快速验证抓取链路。
-function TranscriptDebugPanel({ token }: { token: string }) {
+function TranscriptDebugPanel({ token, notify }: { token: string; notify: Notify }) {
   const [url, setUrl] = useState("https://www.youtube.com/watch?v=xRh2sVcNXQ8");
   const [mode, setMode] = useState<CaptionMode>("service");
   const [result, setResult] = useState<TranscriptDebugResult | null>(null);
@@ -1035,11 +1569,7 @@ function TranscriptDebugPanel({ token }: { token: string }) {
   const [error, setError] = useState<string | null>(null);
 
   const modes: CaptionMode[] = ["service", "auto", "fixture"];
-  const modeLabel: Record<CaptionMode, string> = {
-    service: "香港服务",
-    auto: "自动",
-    fixture: "示例"
-  };
+  const modeLabel: Record<CaptionMode, string> = { service: "香港服务", auto: "自动", fixture: "示例" };
 
   async function fetchTranscript() {
     setLoading(true);
@@ -1047,11 +1577,10 @@ function TranscriptDebugPanel({ token }: { token: string }) {
     setResult(null);
     try {
       const query = `v=${encodeURIComponent(url)}&mode=${mode}`;
-      const response = await fetch(`/api/admin/transcript?${query}`, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
+      const response = await fetch(`/api/admin/transcript?${query}`, { headers: { Authorization: `Bearer ${token}` } });
       const data = (await response.json()) as TranscriptDebugResult;
       setResult(data);
+      notify(data.ok ? `字幕拉取成功 · ${data.elapsedMs ?? "-"} ms` : `拉取失败 · ${data.error?.code ?? "-"}`);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "请求失败");
     } finally {
@@ -1060,57 +1589,43 @@ function TranscriptDebugPanel({ token }: { token: string }) {
   }
 
   return (
-    <ConsoleWidePanel
-      title="字幕调试"
-      description="只拉取字幕、不生成文章。用于快速验证多个视频的抓取链路与缓存命中。"
-      onRefresh={fetchTranscript}
-      error={error}
-    >
-      <div className="transcriptDebug">
+    <ConsoleWidePanel title="字幕调试" description="只拉取字幕、不生成文章。用于快速验证多个视频的抓取链路与缓存命中。" onRefresh={fetchTranscript} error={error}>
+      <div className="debugGrid">
         <div className="fieldBlock">
           <label htmlFor="debug-url">YouTube URL / videoId</label>
-          <input id="debug-url" name="debugUrl" value={url} onInput={(event) => setUrl(event.currentTarget.value)} />
+          <input className="inp" id="debug-url" name="debugUrl" value={url} onInput={(event) => setUrl(event.currentTarget.value)} />
         </div>
-        <div className="segmented">
+        <div className="segmented" style={{ maxWidth: "320px", marginBottom: "16px" }}>
           {modes.map((value) => (
-            <button
-              key={value}
-              type="button"
-              className={mode === value ? "modeButton active" : "modeButton"}
-              onClick={() => setMode(value)}
-            >
+            <button key={value} type="button" className={mode === value ? "segBtn active" : "segBtn"} onClick={() => setMode(value)}>
               {modeLabel[value]}
             </button>
           ))}
         </div>
-        <button className="primaryAction" type="button" disabled={loading} onClick={fetchTranscript}>
+        <button className="primaryBtn" type="button" disabled={loading} onClick={fetchTranscript}>
           <Icon name="caption" /> {loading ? "拉取中" : "拉取字幕"}
         </button>
 
         {result && (
-          <div className="debugResult">
-            <div className="sourceAuditPanel">
-              <InfoRow icon="pulse" label="结果" value={result.ok ? "成功" : `失败：${result.error?.code ?? "-"}`} />
-              <InfoRow icon="sequence" label="耗时" value={`${result.elapsedMs ?? "-"} ms`} />
-              {result.ok && <InfoRow icon="storage" label="语言" value={String(result.language)} />}
-              {result.ok && <InfoRow icon="proxy" label="传输路径" value={formatTransport(result.transport as never)} />}
-              {result.ok && (
-                <InfoRow icon="sequence" label="片段 / 字符" value={`${result.stats?.segmentCount ?? 0} / ${result.stats?.charCount ?? 0}`} />
-              )}
-              {result.ok && <InfoRow icon="caption" label="自动字幕" value={result.isAutoGenerated ? "是" : "否"} />}
-              {!result.ok && <InfoRow icon="lock" label="错误信息" value={result.error?.message ?? "-"} />}
-            </div>
+          <div className="card pad" style={{ marginTop: "20px", animation: "fadeUp .3s var(--ease)" }}>
+            <div className="dRow"><Icon name="pulse" /><span className="k">结果</span><span className={result.ok ? "v good" : "v"}>{result.ok ? "成功" : `失败：${result.error?.code ?? "-"}`}</span></div>
+            <div className="dRow"><Icon name="sequence" /><span className="k">耗时</span><span className="v">{result.elapsedMs ?? "-"} ms</span></div>
+            {result.ok && <div className="dRow"><Icon name="storage" /><span className="k">语言</span><span className="v">{String(result.language)}</span></div>}
+            {result.ok && <div className="dRow"><Icon name="proxy" /><span className="k">传输路径</span><span className="v">{formatTransport(result.transport as never)}</span></div>}
+            {result.ok && <div className="dRow"><Icon name="sequence" /><span className="k">片段 / 字符</span><span className="v">{result.stats?.segmentCount ?? 0} / {result.stats?.charCount ?? 0}</span></div>}
+            {result.ok && <div className="dRow"><Icon name="caption" /><span className="k">自动字幕</span><span className="v">{result.isAutoGenerated ? "是" : "否"}</span></div>}
+            {!result.ok && <div className="dRow"><Icon name="lock" /><span className="k">错误信息</span><span className="v">{result.error?.message ?? "-"}</span></div>}
             {(result.attempts?.length ?? 0) > 0 && (
               <div className="attemptList">
                 {result.attempts!.map((attempt, idx) => (
-                  <span key={idx} className={attempt.status === "success" ? "statusPill success" : "statusPill warn"}>
+                  <span key={idx} className={`attemptPill ${attempt.status === "success" ? "ok" : "fail"}`}>
                     {attempt.id}:{attempt.status}
                     {attempt.errorCode ? `(${attempt.errorCode})` : ""}
                   </span>
                 ))}
               </div>
             )}
-            {result.textPreview && <pre className="transcriptPreview">{result.textPreview}</pre>}
+            {result.textPreview && <pre className="transcriptPrev">{result.textPreview}</pre>}
           </div>
         )}
       </div>
@@ -1118,7 +1633,7 @@ function TranscriptDebugPanel({ token }: { token: string }) {
   );
 }
 
-function ConsolePage(props: { token: string; capabilities: Capabilities | null; onOpenWorkspace: () => void }) {
+function ConsolePage(props: { token: string; capabilities: Capabilities | null; notify: Notify; onOpenWorkspace: () => void }) {
   const [activeTab, setActiveTab] = useState<ConsoleTab>("history");
   const [jobs, setJobs] = useState<AdminJob[]>([]);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
@@ -1206,95 +1721,111 @@ function ConsolePage(props: { token: string; capabilities: Capabilities | null; 
   ];
 
   return (
-    <div className="consolePage">
+    <section className="view show console">
       <aside className="consoleSidebar">
-        <div className="consoleSelect">TF Editorial Studio <Icon name="chevron" /></div>
+        <div className="consoleSelect">
+          Lede Studio <Icon name="chevron" />
+        </div>
         {tabs.map((tab) => (
-          <button
-            className={activeTab === tab.id ? "consoleNav active" : "consoleNav"}
-            key={tab.id}
-            type="button"
-            onClick={() => setActiveTab(tab.id)}
-          >
+          <button className={activeTab === tab.id ? "consoleNav active" : "consoleNav"} key={tab.id} type="button" onClick={() => setActiveTab(tab.id)}>
             <Icon name={tab.icon} /> {tab.label}
           </button>
         ))}
         <div className="consoleMetrics">
-          <InfoRow icon="jobs" label="总作业数" value={String(jobs.length)} />
-          <InfoRow icon="storage" label="队列" value={props.capabilities?.queueEnabled ? "enabled" : "disabled"} />
-          <InfoRow icon="caption" label="抓取服务" value={props.capabilities?.serviceAvailable ? "ready" : "off"} />
+          <div className="miniInfo"><Icon name="jobs" /><span className="k">总作业</span><span className="v">{jobs.length}</span></div>
+          <div className="miniInfo"><Icon name="caption" /><span className="k">抓取</span><span className={props.capabilities?.serviceAvailable ? "v good" : "v"}>{props.capabilities?.serviceAvailable ? "ready" : "off"}</span></div>
         </div>
-        <button className="tokenButton" type="button" onClick={props.onOpenWorkspace}>在 Workspace 中打开</button>
+        <button className="ghostBtn" style={{ justifyContent: "center", marginTop: "12px" }} type="button" onClick={props.onOpenWorkspace}>
+          回到工作台
+        </button>
       </aside>
 
-      {activeTab === "history" && (
-        <>
-          <JobHistoryPanel jobs={jobs} selectedJobId={selectedJobId} error={error} onRefresh={loadJobs} onSelect={setSelectedJobId} />
-          <JobSnapshotPanel selectedJob={selectedJob} snapshot={snapshot} events={events} />
-        </>
-      )}
+      <div className="consoleContent">
+        {activeTab === "history" && (
+          <>
+            <JobHistoryPanel jobs={jobs} selectedJobId={selectedJobId} error={error} onRefresh={loadJobs} onSelect={setSelectedJobId} notify={props.notify} />
+            <JobSnapshotPanel selectedJob={selectedJob} snapshot={snapshot} events={events} />
+          </>
+        )}
 
-      {activeTab === "jobs" && (
-        <ConsoleWidePanel title="作业管理" description="查看最近作业状态、来源、模型和事件进度。" onRefresh={loadJobs} error={error}>
-          <div className="adminTable">
-            <div className="adminTableHead jobsTable">
-              <span>状态</span>
-              <span>作业</span>
-              <span>来源</span>
-              <span>模型</span>
-              <span>创建</span>
-              <span>完成</span>
-              <span>事件</span>
-            </div>
-            {jobs.map((job) => (
-              <button className="adminTableRow jobsTable" key={job.id} type="button" onClick={() => {
-                setSelectedJobId(job.id);
-                setActiveTab("history");
-              }}>
-                <span className={job.status === "completed" ? "statusPill success" : "statusPill warn"}>{job.status}</span>
-                <span className="monoCell">{job.id}</span>
-                <span>{job.transcriptSource}</span>
-                <span>{job.model}</span>
-                <span>{formatTime(job.createdAt)}</span>
-                <span>{job.completedAt ? formatTime(job.completedAt) : "-"}</span>
-                <span>{job.lastSeq}</span>
-              </button>
-            ))}
-          </div>
-        </ConsoleWidePanel>
-      )}
-
-      {activeTab === "events" && (
-        <ConsoleWidePanel title="事件日志" description="按时间查看所有作业的结构化事件。" onRefresh={loadGlobalEvents} error={error}>
-          <div className="adminTable">
-            <div className="adminTableHead eventsTable">
-              <span>时间</span>
-              <span>作业</span>
-              <span>Seq</span>
-              <span>类型</span>
-              <span>Payload</span>
-            </div>
-            {globalEvents.map((event) => (
-              <div className="adminTableRow eventsTable" key={`${event.jobId}:${event.seq}`}>
-                <span>{formatTime(event.createdAt)}</span>
-                <span className="monoCell">{event.jobId}</span>
-                <span>{event.seq}</span>
-                <span className="statusPill neutral">{event.type}</span>
-                <code>{formatPayload(event.payload)}</code>
+        {activeTab === "jobs" && (
+          <ConsoleWidePanel title="作业管理" description="查看最近作业状态、来源、模型与事件进度。" onRefresh={loadJobs} error={error} notify={props.notify}>
+            <div className="tbl">
+              <div className="tblHead jobsTable">
+                <span>状态</span>
+                <span>作业</span>
+                <span>来源</span>
+                <span>模型</span>
+                <span>创建</span>
+                <span>完成</span>
+                <span>事件</span>
               </div>
-            ))}
-          </div>
-        </ConsoleWidePanel>
-      )}
+              {jobs.map((job) => (
+                <button
+                  className="tblRow jobsTable"
+                  key={job.id}
+                  type="button"
+                  onClick={() => {
+                    setSelectedJobId(job.id);
+                    setActiveTab("history");
+                  }}
+                >
+                  <span>
+                    <span className={job.status === "completed" ? "pill success" : "pill warn"}>{job.status}</span>
+                  </span>
+                  <span className="mono">{job.id}</span>
+                  <span>{job.transcriptSource}</span>
+                  <span>{job.model}</span>
+                  <span>{formatTime(job.createdAt)}</span>
+                  <span>{job.completedAt ? formatTime(job.completedAt) : "-"}</span>
+                  <span>{job.lastSeq}</span>
+                </button>
+              ))}
+            </div>
+          </ConsoleWidePanel>
+        )}
 
-      {activeTab === "transcript" && <TranscriptDebugPanel token={props.token} />}
+        {activeTab === "events" && (
+          <ConsoleWidePanel title="事件日志" description="按时间查看所有作业的结构化 NDJSON 事件。" onRefresh={loadGlobalEvents} error={error} notify={props.notify}>
+            <div className="tbl">
+              <div className="tblHead eventsTable">
+                <span>时间</span>
+                <span>作业</span>
+                <span>Seq</span>
+                <span>类型</span>
+                <span>Payload</span>
+              </div>
+              {globalEvents.map((event) => (
+                <div className="tblRow eventsTable" key={`${event.jobId}:${event.seq}`}>
+                  <span>{formatTime(event.createdAt)}</span>
+                  <span className="mono">{event.jobId}</span>
+                  <span>{event.seq}</span>
+                  <span>
+                    <span className="pill neutral">{event.type}</span>
+                  </span>
+                  <code>{formatPayload(event.payload)}</code>
+                </div>
+              ))}
+            </div>
+          </ConsoleWidePanel>
+        )}
 
-      {activeTab === "settings" && (
-        <ConsoleWidePanel title="系统设置" description="只读运行状态，不展示 secret 原文。" onRefresh={loadSystemStatus} error={error}>
-          {systemStatus ? <SystemStatusPanel status={systemStatus} /> : <div className="emptyArticle"><h1>暂无系统状态</h1><p>点击刷新读取 Worker 运行状态。</p></div>}
-        </ConsoleWidePanel>
-      )}
-    </div>
+        {activeTab === "transcript" && <TranscriptDebugPanel token={props.token} notify={props.notify} />}
+
+        {activeTab === "settings" && (
+          <ConsoleWidePanel title="系统设置" description="只读运行状态，不展示 secret 原文。" onRefresh={loadSystemStatus} error={error} notify={props.notify}>
+            {systemStatus ? (
+              <SystemStatusPanel status={systemStatus} />
+            ) : (
+              <div className="emptyState">
+                <h1>暂无系统状态</h1>
+                <p>点击刷新读取 Worker 运行状态。</p>
+              </div>
+            )}
+          </ConsoleWidePanel>
+        )}
+      </div>
+    </section>
   );
 }
 
@@ -1304,32 +1835,31 @@ function JobHistoryPanel(props: {
   error: string | null;
   onRefresh: () => void;
   onSelect: (jobId: string) => void;
+  notify: Notify;
 }) {
   return (
     <section className="jobHistory">
       <div className="panelHeader">
         <div>
           <h1>作业历史</h1>
-          <p>登录后可查看最近生成、事件、snapshot 和章节状态。</p>
+          <p>查看最近生成、事件、快照与章节状态。</p>
         </div>
-        <button className="ghostButton" type="button" onClick={props.onRefresh}><Icon name="restore" /> 刷新</button>
+        <button className="ghostBtn" type="button" onClick={() => { props.onRefresh(); props.notify("已刷新"); }}>
+          <Icon name="restore" /> 刷新
+        </button>
       </div>
-      <div className="searchBox"><Icon name="search" /> 搜索作业标题、来源或关键词...</div>
+      <div className="searchBox">
+        <Icon name="search" /> 搜索标题、来源或关键词...
+      </div>
       <div className="jobList">
         {props.jobs.map((job) => (
-          <button
-            className={job.id === props.selectedJobId ? "jobRow selected" : "jobRow"}
-            key={job.id}
-            type="button"
-            onClick={() => props.onSelect(job.id)}
-          >
+          <button className={job.id === props.selectedJobId ? "jobRow selected" : "jobRow"} key={job.id} type="button" onClick={() => props.onSelect(job.id)}>
             <span className={job.status === "completed" ? "statusDot success" : "statusDot warn"} />
-            <span>
-              <strong>{job.title ?? "Untitled job"}</strong>
+            <span className="jt">
+              <strong>{job.title ?? "未命名作业"}</strong>
               <small>{job.transcriptSource} · {job.model}</small>
             </span>
             <time>{formatTime(job.createdAt)}</time>
-            <Icon name="more" />
           </button>
         ))}
       </div>
@@ -1339,35 +1869,83 @@ function JobHistoryPanel(props: {
 }
 
 function JobSnapshotPanel(props: { selectedJob: AdminJob | null; snapshot: JobSnapshot | null; events: AdminEvent[] }) {
+  const jobId = props.selectedJob?.id ?? null;
+  const [summaries, setSummaries] = useState<Record<string, FiveWOneH>>({});
+  const [fivewOpen, setFivewOpen] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSummaries({});
+    setFivewOpen(null);
+  }, [jobId]);
+
+  async function toggleFiveW(sectionId: string) {
+    setFivewOpen((cur) => (cur === sectionId ? null : sectionId));
+    if (!jobId || summaries[sectionId]) return;
+    try {
+      const res = await fetch(`/api/sections/${encodeURIComponent(sectionId)}/5w1h`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jobId })
+      });
+      if (!res.ok) return;
+      const summary = (await res.json()) as FiveWOneH;
+      setSummaries((cur) => ({ ...cur, [sectionId]: summary }));
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  function download() {
+    if (!props.snapshot?.markdown) return;
+    const blob = new Blob([props.snapshot.markdown], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${jobId ?? "report"}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
   return (
     <section className="jobSnapshot">
-      <div className="snapshotHeader">
-        <div>
-          <span className="paperTag">作业快照</span>
-          <span className="completeDot">{props.selectedJob?.status ?? "empty"}</span>
+      <div className="snapHead">
+        <div style={{ display: "flex", gap: "10px", alignItems: "center" }}>
+          <span className="paperTag">报告快照</span>
+          <span className="stateDot">{props.selectedJob?.status ?? "empty"}</span>
         </div>
-        <span>{props.selectedJob?.id ?? "No job selected"}</span>
+        <div style={{ display: "flex", gap: "10px", alignItems: "center" }}>
+          {props.snapshot?.markdown && (
+            <button className="miniBtn" type="button" onClick={download}>
+              <Icon name="download" /> 下载 MD
+            </button>
+          )}
+          <span className="mono">{jobId ?? "未选中作业"}</span>
+        </div>
       </div>
 
-      <div className="snapshotPaper">
-        {props.snapshot?.markdown ? (
-          <div className="snapshotGrid">
-            <article dangerouslySetInnerHTML={{ __html: markdownToSafeHtml(props.snapshot.markdown) }} />
-            <aside>
-              <h2>事件流</h2>
-              {props.events.slice(-8).map((event) => (
-                <div className="eventRow" key={event.seq}>
-                  <span>{event.seq}</span>
-                  <strong>{event.type}</strong>
-                  <small>{formatTime(event.createdAt)}</small>
-                </div>
-              ))}
-            </aside>
+      {props.snapshot?.markdown ? (
+        <div className="snapGrid">
+          <div className="snapPaper">
+            <div className="paper" dangerouslySetInnerHTML={{ __html: markdownToSafeHtml(props.snapshot.markdown) }} />
           </div>
-        ) : (
-          <div className="emptyArticle"><h1>暂无选中作业</h1><p>生成一次文章后，Console 会展示历史、事件和 snapshot。</p></div>
-        )}
-      </div>
+          <div>
+            <SideFiveW sections={props.snapshot.sections ?? []} summaries={summaries} fivewOpen={fivewOpen} onToggle={toggleFiveW} />
+            <h3 style={{ fontFamily: "var(--font-read)", fontSize: "14px", margin: "20px 0 12px", color: "var(--muted)" }}>事件流</h3>
+            {props.events.slice(-8).map((event) => (
+              <div className="eventRow" key={event.seq}>
+                <span className="seq">{event.seq}</span>
+                <strong>{event.type}</strong>
+                <small>{formatTime(event.createdAt)}</small>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : (
+        <div className="emptyState">
+          <h1>暂无选中作业</h1>
+          <p>生成一次文章后，控制台会展示历史、事件与快照。</p>
+        </div>
+      )}
     </section>
   );
 }
@@ -1377,16 +1955,19 @@ function ConsoleWidePanel(props: {
   description: string;
   error: string | null;
   onRefresh: () => void;
+  notify?: Notify;
   children: ComponentChildren;
 }) {
   return (
-    <section className="consoleWidePanel">
+    <section className="widePanel">
       <div className="panelHeader">
         <div>
           <h1>{props.title}</h1>
           <p>{props.description}</p>
         </div>
-        <button className="ghostButton" type="button" onClick={props.onRefresh}><Icon name="restore" /> 刷新</button>
+        <button className="ghostBtn" type="button" onClick={() => { props.onRefresh(); props.notify?.("已刷新"); }}>
+          <Icon name="restore" /> 刷新
+        </button>
       </div>
       {props.error && <p className="consoleError">{props.error}</p>}
       {props.children}
@@ -1399,7 +1980,6 @@ function SystemStatusPanel({ status }: { status: AdminSystemStatus }) {
     <div className="systemGrid">
       <StatusTile label="环境" value={status.appEnv} />
       <StatusTile label="Gemini 模式" value={status.geminiMode} />
-      <StatusTile label="队列" value={status.queueEnabled ? "enabled" : "disabled"} />
       <StatusTile label="抓取服务" value={status.transcriptService ? "在线" : "missing"} tone={status.transcriptService ? "good" : "warn"} />
       <StatusTile label="Gemini key" value={`${status.gemini.keyCount} configured`} tone={status.gemini.configured ? "good" : "bad"} />
       <StatusTile label="Key 冷却" value={`${status.gemini.coolingCount} cooling`} tone={status.gemini.coolingCount ? "warn" : "good"} />
@@ -1428,7 +2008,13 @@ function LoginModal({ onClose, onLogin }: { onClose: () => void; onLogin: (token
   const [token, setToken] = useState("");
 
   return (
-    <div className="modalBackdrop" role="presentation">
+    <div
+      className="backdrop show"
+      role="presentation"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
       <form
         className="loginModal"
         onSubmit={(event) => {
@@ -1436,62 +2022,25 @@ function LoginModal({ onClose, onLogin }: { onClose: () => void; onLogin: (token
           if (token.trim()) onLogin(token.trim());
         }}
       >
-        <button className="closeButton" type="button" onClick={onClose}>×</button>
-        <span className="brandMark">TF</span>
-        <h1>Encrypted Console</h1>
-        <p>输入 ADMIN_TOKEN 后进入完整后台控制台。Token 只保存在本次浏览器会话。</p>
-        <label htmlFor="admin-token">
-          Admin Token
-          <input
-            id="admin-token"
-            name="adminToken"
-            type="password"
-            autoComplete="current-password"
-            autoFocus
-            value={token}
-            onInput={(event) => setToken(event.currentTarget.value)}
-          />
-        </label>
-        <button className="primaryAction full" type="submit"><Icon name="unlock" /> 进入 Console</button>
+        <button className="closeBtn" type="button" onClick={onClose}>
+          ×
+        </button>
+        <span className="brandMark">
+          <Icon name="lock" />
+        </span>
+        <h1>控制台登录</h1>
+        <p>
+          输入 ADMIN_TOKEN 进入后台控制台。
+          <br />
+          Token 只保存在本次浏览器会话。
+        </p>
+        <label htmlFor="admin-token">Admin Token</label>
+        <input className="inp" id="admin-token" name="adminToken" type="password" autoComplete="current-password" autoFocus placeholder="••••••••••••" value={token} onInput={(event) => setToken(event.currentTarget.value)} />
+        <button className="primaryBtn full" type="submit">
+          <Icon name="unlock" /> 进入控制台
+        </button>
       </form>
     </div>
-  );
-}
-
-function SummaryGrid({ summary }: { summary: FiveWOneH }) {
-  return (
-    <dl className="summaryGrid">
-      <dt>Who</dt><dd>{summary.who}</dd>
-      <dt>What</dt><dd>{summary.what}</dd>
-      <dt>When</dt><dd>{summary.when}</dd>
-      <dt>Where</dt><dd>{summary.where}</dd>
-      <dt>Why</dt><dd>{summary.why}</dd>
-      <dt>How</dt><dd>{summary.how}</dd>
-    </dl>
-  );
-}
-
-function ErrorPanel({ error, savedPartial, serviceAvailable, onService, onFixture, onRestore }: {
-  error: AppErrorView;
-  savedPartial: SavedPartial | null;
-  serviceAvailable: boolean;
-  onService: () => void;
-  onFixture: () => void;
-  onRestore: (partial: SavedPartial) => void;
-}) {
-  const fetchFailed = ["captcha_or_blocked", "proxy_unavailable", "no_caption", "region_limited", "stream_interrupted"].includes(
-    error.code
-  );
-  return (
-    <section className="errorPanel">
-      <strong>{error.code}</strong>
-      <p>{error.message}</p>
-      <div className="errorActions">
-        {fetchFailed && serviceAvailable && <button type="button" onClick={onService}>改用香港服务</button>}
-        {fetchFailed && <button type="button" onClick={onFixture}>改用示例字幕</button>}
-        {error.code === "stream_interrupted" && savedPartial && <button type="button" onClick={() => onRestore(savedPartial)}>恢复 partial</button>}
-      </div>
-    </section>
   );
 }
 
@@ -1529,20 +2078,17 @@ function formatTransport(transport: ContentSourceAudit["transport"]): string {
   return labels[transport];
 }
 
-function InfoRow({ icon, label, value }: { icon: IconName; label: string; value: string }) {
-  return (
-    <div className="infoRow">
-      <Icon name={icon} />
-      <span>{label}</span>
-      <strong>{value}</strong>
-    </div>
-  );
+// 与后端 estimateTokens 阈值对应：直观显示这段字幕会走哪一档（方便排查）。
+function routeTierLabel(tokens: number): string {
+  if (tokens <= 1200) return "单次生成";
+  if (tokens <= 12000) return "整篇 Plan→写作";
+  return "Map 分片精读";
 }
 
 type IconName =
-  | "workspace" | "console" | "lock" | "unlock" | "chevron" | "pulse" | "caption"
+  | "workspace" | "console" | "lock" | "unlock" | "chevron" | "chevronR" | "pulse" | "caption"
   | "storage" | "proxy" | "sequence" | "restore" | "spark" | "copy" | "download"
-  | "history" | "jobs" | "events" | "settings" | "search" | "more";
+  | "history" | "jobs" | "events" | "settings" | "search" | "more" | "check" | "bulb" | "doc";
 
 function Icon({ name }: { name: IconName }) {
   const paths: Record<IconName, string> = {
@@ -1551,12 +2097,13 @@ function Icon({ name }: { name: IconName }) {
     lock: "M7 10h10v9H7z M9 10V8a3 3 0 0 1 6 0v2",
     unlock: "M7 10h10v9H7z M9 10V8a3 3 0 0 1 5.5-1.7",
     chevron: "M8 10l4 4 4-4",
+    chevronR: "M10 8l4 4-4 4",
     pulse: "M4 13h4l2-6 4 10 2-4h4",
     caption: "M4 6h16v12H4z M7 14h4 M13 14h4",
     storage: "M5 7c0-2 14-2 14 0v10c0 2-14 2-14 0z M5 12c0 2 14 2 14 0",
     proxy: "M7 12a5 5 0 0 1 10 0 M5 18h14 M12 12v6",
     sequence: "M7 7h10 M7 12h10 M7 17h10",
-    restore: "M8 8H4v-4 M5 9a7 7 0 1 1 1 8",
+    restore: "M8 8H4V4 M5 9a7 7 0 1 1 1 8",
     spark: "M12 3l2 6 6 2-6 2-2 6-2-6-6-2 6-2z",
     copy: "M8 8h10v10H8z M6 16H4V4h12v2",
     download: "M12 4v10 M8 10l4 4 4-4 M5 19h14",
@@ -1565,11 +2112,16 @@ function Icon({ name }: { name: IconName }) {
     events: "M12 4v16 M6 8h12 M8 16h8",
     settings: "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z M4 12h2 M18 12h2 M12 4v2 M12 18v2",
     search: "M10 17a7 7 0 1 1 5-2l5 5",
-    more: "M6 12h.1 M12 12h.1 M18 12h.1"
+    more: "M6 12h.1 M12 12h.1 M18 12h.1",
+    check: "M5 12l4 4 10-10",
+    bulb: "M9 18h6 M10 21h4 M12 3a6 6 0 0 0-4 10c1 1 1 2 1 3h6c0-1 0-2 1-3a6 6 0 0 0-4-10z",
+    doc: "M7 3h7l4 4v14H7z M14 3v4h4 M10 13h5 M10 16h5"
   };
   return (
-    <svg className="icon" viewBox="0 0 24 24" aria-hidden="true">
-      <path d={paths[name]} />
+    <svg className="ic" viewBox="0 0 24 24" aria-hidden="true">
+      {paths[name].split(" M").map((segment, index) => (
+        <path key={index} d={index === 0 ? segment : `M${segment}`} />
+      ))}
     </svg>
   );
 }

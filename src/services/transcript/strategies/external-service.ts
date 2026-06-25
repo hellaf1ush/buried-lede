@@ -26,10 +26,56 @@ type LanguagesResponse = {
   error?: { code?: string; message?: string };
 };
 
+export type VideoChapter = { start: number; end: number; title: string };
+export type VideoMetadata = {
+  videoId: string;
+  title: string | null;
+  channel: string | null;
+  uploader: string | null;
+  durationSeconds: number | null;
+  description: string;
+  chapters: VideoChapter[];
+};
+
+type MetadataResponse = {
+  ok: boolean;
+  title?: string | null;
+  channel?: string | null;
+  uploader?: string | null;
+  durationSeconds?: number | null;
+  description?: string;
+  chapters?: Array<{ start?: number; end?: number; title?: string }>;
+  error?: { code?: string; message?: string };
+};
+
 const serviceTimeoutMs = 60_000;
 
 export function externalServiceAvailable(env: Env): boolean {
   return Boolean(env.TRANSCRIPT_SERVICE_URL && env.TRANSCRIPT_SERVICE_TOKEN);
+}
+
+// 视频 metadata（description + 章节 + 频道）。调用方应包 try/catch——拿不到不影响生成。
+export async function fetchExternalServiceMetadata(videoId: string, env: Env): Promise<VideoMetadata> {
+  if (!externalServiceAvailable(env)) {
+    throw new AppError("proxy_unavailable", "外置字幕服务未配置（TRANSCRIPT_SERVICE_URL/TOKEN）。");
+  }
+  const response = await callService(`/metadata?v=${encodeURIComponent(videoId)}`, env);
+  const payload = (await response.json().catch(() => null)) as MetadataResponse | null;
+  if (!payload) throw new AppError("parse_failed", "外置 metadata 返回非 JSON。");
+  if (!payload.ok) throw mapServiceError(payload.error?.code, payload.error?.message);
+  return {
+    videoId,
+    title: payload.title ?? null,
+    channel: payload.channel ?? null,
+    uploader: payload.uploader ?? null,
+    durationSeconds: payload.durationSeconds ?? null,
+    description: payload.description ?? "",
+    chapters: Array.isArray(payload.chapters)
+      ? payload.chapters
+          .map((c) => ({ start: Number(c.start ?? 0), end: Number(c.end ?? 0), title: String(c.title ?? "").trim() }))
+          .filter((c) => c.title)
+      : []
+  };
 }
 
 async function callService(path: string, env: Env): Promise<Response> {

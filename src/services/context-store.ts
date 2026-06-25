@@ -112,6 +112,12 @@ export class ContextStore {
       .run();
   }
 
+  // 保存本次生成的具名说话人（仅单嘉宾高置信时非空）；供 5W1H 的 Who 安全门控。
+  async saveSpeaker(jobId: string, speaker: string): Promise<void> {
+    if (!speaker) return;
+    await this.env.ARTICLE_KV.put(speakerKey(jobId), speaker, { expirationTtl: 60 * 60 * 72 });
+  }
+
   async saveFinal(jobId: string, markdown: string): Promise<void> {
     await this.env.ARTICLE_KV.put(finalKey(jobId), markdown, {
       expirationTtl: 60 * 60 * 72
@@ -209,7 +215,7 @@ export class ContextStore {
   async getSummaryContext(
     jobId: string,
     sectionId: string
-  ): Promise<{ articleMarkdown: string; sectionMarkdown: string; sectionTitle: string } | null> {
+  ): Promise<{ articleMarkdown: string; sectionMarkdown: string; sectionTitle: string; speaker: string } | null> {
     const section = await this.env.DB.prepare(
       "SELECT id, idx, title, level, markdown FROM sections WHERE job_id = ? AND id = ?"
     )
@@ -220,11 +226,13 @@ export class ContextStore {
 
     const articleMarkdown = (await this.env.ARTICLE_KV.get(finalKey(jobId))) ?? "";
     if (!articleMarkdown) return null;
+    const speaker = (await this.env.ARTICLE_KV.get(speakerKey(jobId))) ?? "";
 
     return {
       articleMarkdown,
       sectionMarkdown: section.markdown,
-      sectionTitle: section.title
+      sectionTitle: section.title,
+      speaker
     };
   }
 
@@ -380,6 +388,7 @@ export function makeStoredEvent(
 
 const partialKey = (jobId: string) => `article:${jobId}:partial`;
 const finalKey = (jobId: string) => `article:${jobId}:markdown`;
+const speakerKey = (jobId: string) => `article:${jobId}:speaker`;
 
 function parseVideoIdForStorage(url: string): string | null {
   try {

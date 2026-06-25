@@ -171,6 +171,70 @@ export async function listLanguages(input, { config }) {
   return { videoId, title: title || null, channel: channel || null, durationSeconds: duration ? Number(duration) : null, tracks };
 }
 
+// ——— 视频 metadata：description + chapters + uploader（供说话人/章节/内容画像）———
+export async function fetchMetadata(input, { config }) {
+  const videoId = parseVideoId(input);
+  if (!videoId) throw new TranscriptError("invalid_video_id", "无效的 YouTube 视频 ID / 链接。", { status: 400 });
+
+  const args = [config.ytdlpBin, "--js-runtimes", `deno:${config.denoBin}`];
+  if (config.proxyUrl) args.push("--proxy", config.proxyUrl);
+  args.push(
+    "--no-warnings",
+    "--no-playlist",
+    "--skip-download",
+    "--print",
+    "%(title)s",
+    "--print",
+    "%(channel)s",
+    "--print",
+    "%(uploader)s",
+    "--print",
+    "%(duration)s",
+    "--print",
+    "%(chapters)j",
+    "--print",
+    "%(description)j",
+    `https://www.youtube.com/watch?v=${videoId}`
+  );
+
+  const { stdout, stderr } = await runYtdlp(args, config.timeoutMs);
+  const classified = classifyError(stderr);
+  if (classified) throw classified;
+
+  const lines = stdout.split("\n");
+  const [title = "", channel = "", uploader = "", duration = "", chaptersJson = "null", descJson = '""'] = lines;
+  return {
+    videoId,
+    title: title && title !== "NA" ? title : null,
+    channel: channel && channel !== "NA" ? channel : null,
+    uploader: uploader && uploader !== "NA" ? uploader : null,
+    durationSeconds: duration && duration !== "NA" ? Number(duration) : null,
+    chapters: parseChapters(chaptersJson),
+    description: parseJsonString(descJson)
+  };
+}
+
+function parseChapters(json) {
+  try {
+    const arr = JSON.parse(json);
+    if (!Array.isArray(arr)) return [];
+    return arr
+      .map((c) => ({ start: Number(c.start_time) || 0, end: Number(c.end_time) || 0, title: String(c.title || "").trim() }))
+      .filter((c) => c.title);
+  } catch {
+    return [];
+  }
+}
+
+function parseJsonString(json) {
+  try {
+    const v = JSON.parse(json);
+    return typeof v === "string" ? v : "";
+  } catch {
+    return "";
+  }
+}
+
 // 对外暴露的语言摘要（去掉内部 url）。
 export function languageSummary(info) {
   return Object.values(info.tracks).map(({ code, name, kind }) => ({ code, name, kind }));

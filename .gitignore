@@ -11,3 +11,6 @@ test-results/
 .secrets/
 
 .DS_Store
+
+# eval 生成的报告（产物）
+eval/report.md

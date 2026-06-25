@@ -914,8 +914,10 @@ function transcriptTab(){
   </section>`;
 }
 function runDebug(){
+  const box=document.getElementById('debugResult');
+  if(!box)return;
   toast('字幕拉取成功 · 1284 ms');
-  document.getElementById('debugResult').innerHTML=`<div class="card pad fadeIn" style="margin-top:20px">
+  box.innerHTML=`<div class="card pad fadeIn" style="margin-top:20px">
     <div class="infoRow">${icon('pulse')}<span class="k">结果</span><strong class="v good">成功</strong></div>
     <div class="infoRow">${icon('sequence')}<span class="k">耗时</span><strong class="v">1284 ms</strong></div>
     <div class="infoRow">${icon('storage')}<span class="k">语言</span><strong class="v">zh-Hans</strong></div>

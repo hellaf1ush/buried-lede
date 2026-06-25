@@ -17,7 +17,13 @@ import { parseSections } from "../services/section-parser";
 import type { CaptionMode, TranscriptProviderAttempt } from "../services/transcript";
 import { resolveTranscript } from "../services/youtube";
 import { parseVideoId } from "../services/transcript";
-import { externalServiceAvailable, fetchExternalServiceLanguages } from "../services/transcript/strategies/external-service";
+import {
+  externalServiceAvailable,
+  fetchExternalServiceLanguages,
+  fetchExternalServiceMetadata
+} from "../services/transcript/strategies/external-service";
+import { profileContent, type ContentProfile } from "../services/llm/profile";
+import { acquireSlot, releaseSlot } from "../services/concurrency";
 import {
   sourceAuditLabel,
   transcriptAuditFromResult,
@@ -37,6 +43,7 @@ type GenerateRequest = {
   lang?: string;
   outputLang?: string;
   mode?: string;
+  forceMode?: string;
   turnstileToken?: string;
 };
 
@@ -66,17 +73,23 @@ generateRoutes.post("/generate", async (c) => {
   }
 
   // 人机验证（Turnstile）：配置了密钥才强制，挡脚本/爬虫刷免费额度。
-  try {
-    await assertTurnstile(c.env, input.turnstileToken, c.req.header("CF-Connecting-IP"));
-  } catch (error) {
-    const appError = toAppError(error);
-    return c.json(appError.toResponse(), appError.status === 403 ? 403 : 400);
+  // 评测台用 X-Eval-Token=ADMIN_TOKEN 免验证（仅内部自动化，不对外）。
+  const evalBypass = Boolean(c.env.ADMIN_TOKEN && c.req.header("X-Eval-Token") === c.env.ADMIN_TOKEN);
+  if (!evalBypass) {
+    try {
+      await assertTurnstile(c.env, input.turnstileToken, c.req.header("CF-Connecting-IP"));
+    } catch (error) {
+      const appError = toAppError(error);
+      return c.json(appError.toResponse(), appError.status === 403 ? 403 : 400);
+    }
   }
 
   const provider = resolveProviderName(input.provider, c.env);
   const tone = isToneLevel(input.tone) ? input.tone : "balanced";
   const outputLang = resolveOutputLang(input.outputLang);
-  const pipelineMode = input.mode === "deep" ? "deep" : "quick"; // 深度精读 / 快速概览（默认）
+  // forceMode：评测台用，强制 oneshot(基线单次) / quick / deep，覆盖默认分流。
+  const forceMode = input.forceMode === "oneshot" || input.forceMode === "quick" || input.forceMode === "deep" ? input.forceMode : null;
+  const pipelineMode = forceMode === "deep" ? "deep" : forceMode === "quick" ? "quick" : input.mode === "deep" ? "deep" : "quick";
 
   // 每日额度上限：仅在会真实调用 LLM 时计数（gemini mock 模式不消耗）。
   if (willCallRealApi(provider, c.env)) {
@@ -85,6 +98,22 @@ generateRoutes.post("/generate", async (c) => {
     } catch (error) {
       return c.json(toAppError(error).toResponse(), 429);
     }
+  }
+
+  // 全局并发上限（背压 L3）：保护下游 LLM/香港服务不被洪峰打挂。超限直接返回繁忙提示。
+  const slot = willCallRealApi(provider, c.env) ? await acquireSlot(c.env) : { ok: true as const, inFlight: 0, max: 0, slotId: undefined };
+  if (!slot.ok) {
+    return c.json(
+      {
+        error: {
+          code: "busy",
+          message: `当前同时生成已达上限（${slot.max} 个），约有 ${Math.max(1, slot.inFlight - slot.max + 1)} 个请求在你前面，请稍后重试。`
+        },
+        inFlight: slot.inFlight,
+        max: slot.max
+      },
+      503
+    );
   }
 
   const jobId = createJobId();
@@ -110,16 +139,40 @@ generateRoutes.post("/generate", async (c) => {
         let articleStream: AsyncGenerator<string>;
         let sourceAudit: ContentSourceAudit;
         let transcriptPreview: string | null = null;
+        let profileView: ContentProfile | null = null;
 
         try {
           const transcript = await resolveTranscript(youtubeUrl, captionMode, c.env, input.lang?.trim() || undefined);
           sourceAudit = transcriptAuditFromResult(transcript);
           transcriptPreview = transcript.text;
-          // 长字幕 + 真实 LLM → 走多阶段管线（Distill→Map→Plan→逐段Write，附进度事件）；
-          // 短字幕 / mock 模式 → 单次生成，避免过度编排。
-          if (willCallRealApi(provider, c.env) && shouldUsePipeline(transcript)) {
+          // 长字幕 + 真实 LLM → 走多阶段管线（含内容画像 + 章节对齐 + 排版决策）；
+          // 短字幕 / mock 模式 → 单次生成。forceMode(评测台) 可强制 oneshot/quick/deep。
+          const usePipeline =
+            forceMode === "oneshot"
+              ? false
+              : willCallRealApi(provider, c.env) && (forceMode === "quick" || forceMode === "deep" || shouldUsePipeline(transcript));
+          if (usePipeline) {
+            // 取视频 metadata（description + 章节）；非致命，拿不到就走无章节兜底。
+            let metadata = null;
+            try {
+              if (externalServiceAvailable(c.env)) metadata = await fetchExternalServiceMetadata(transcript.videoId, c.env);
+            } catch {
+              /* metadata 失败不影响生成 */
+            }
+            // 内容画像：决定排版（对话/报告）+ 说话人归属（客观门控、安全兜底）。
+            const profile = await profileContent(
+              {
+                title: metadata?.title ?? transcript.title ?? null,
+                description: metadata?.description ?? "",
+                chapters: metadata?.chapters ?? [],
+                transcriptSample: transcript.text,
+                provider
+              },
+              c.env
+            );
+            profileView = profile;
             articleStream = runArticlePipeline(
-              { transcript, requirements: normalizedRequirements, provider, tone, mode: pipelineMode, outputLang },
+              { transcript, requirements: normalizedRequirements, provider, tone, mode: pipelineMode, outputLang, profile },
               c.env,
               (stage) => events.write("stage", stage)
             );
@@ -189,6 +242,16 @@ generateRoutes.post("/generate", async (c) => {
           transcriptPreview,
           transcriptChars: transcriptPreview ? transcriptPreview.length : null,
           transcriptTokens: transcriptPreview ? estimateTokens(transcriptPreview) : null,
+          profile: profileView
+            ? {
+                contentType: profileView.contentType,
+                format: profileView.format,
+                guestName: profileView.guestName,
+                participants: profileView.participants,
+                chapterCount: profileView.chapters.length,
+                reason: profileView.reason
+              }
+            : null,
           youtubeUrl,
           generationRequest
         });
@@ -211,6 +274,8 @@ generateRoutes.post("/generate", async (c) => {
         const sections = parseSections(markdown);
         await contextStore.saveSections(jobId, sections);
         await contextStore.saveFinal(jobId, markdown);
+        // 具名说话人（仅单嘉宾高置信）→ 供 5W1H 的 Who 安全门控。
+        if (profileView?.guestName) await contextStore.saveSpeaker(jobId, profileView.guestName);
 
         // 标题以「文章自身的标题」为准（模型生成的自然语言标题），而非视频原标题。
         const articleTitle = extractArticleTitle(markdown);
@@ -251,6 +316,7 @@ generateRoutes.post("/generate", async (c) => {
           });
         }
       } finally {
+        await releaseSlot(c.env, slot.slotId); // 释放并发槽位
         controller.close();
       }
     }

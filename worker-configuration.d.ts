@@ -30,4 +30,6 @@ interface CloudflareBindings {
   // Workers AI（平台内嵌入推理）。可选：缺失时语义切片自动回退固定切片。
   // 最小接口（解耦 workers-types 版本）：只用到 run(model, {text}) → {data: 向量数组}。
   AI?: { run(model: string, inputs: { text: string[] }): Promise<{ data: number[][] }> };
+  // 全局并发上限 Durable Object（背压 L3）。可选：缺失时 fail-open。
+  CONCURRENCY?: DurableObjectNamespace;
 }
