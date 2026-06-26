@@ -11,6 +11,9 @@ const MAX_QUEUE = 20; // 排队上限：再满直接拒（防无限堆积 + 连�
 const SLOT_TTL_MS = 150 * 1000;
 const TICKET_TTL_MS = 15 * 1000; // 排队 ticket 超时未轮询即剔除 → 客户端断开自动让位
 const DEFAULT_HOLD_MS = 90 * 1000; // ETA 用的平均占用时长初值（之后按真实完成 EMA 自校准）
+// 全局 LLM 调用闸：isolate 内信号量只能限单 isolate，多生成跨 isolate 叠加仍会打爆 provider RPM。
+// 这里在 DO 里做**跨所有生成/isolate 的全局在途 LLM 调用上限**（DO 调用是内部子请求，不占 50 外部额度）。
+const LLM_SLOT_TTL_MS = 60 * 1000; // LLM 槽位 TTL（> 单次调用时长，防泄漏）
 
 type Slots = Record<string, number>; // slotId -> 过期时间
 type Acquired = Record<string, number>; // slotId -> 获取时刻（算占用时长 → ETA 自校准）
@@ -26,14 +29,16 @@ export class ConcurrencyLimiter {
     const acquiredAt = (await this.state.storage.get<Acquired>("acquiredAt")) ?? {};
     let queue = (await this.state.storage.get<QueueEntry[]>("queue")) ?? [];
     let avgHoldMs = (await this.state.storage.get<number>("avgHoldMs")) ?? DEFAULT_HOLD_MS;
+    const llmSlots = (await this.state.storage.get<Slots>("llmSlots")) ?? {}; // 全局在途 LLM 调用槽
 
-    // 清理过期槽位 + 过期 ticket（断连/中断不会让计数或队列泄漏）
+    // 清理过期槽位 + 过期 ticket + 过期 LLM 槽（断连/中断不会让计数泄漏）
     for (const k of Object.keys(slots)) {
       if (slots[k] < now) {
         delete slots[k];
         delete acquiredAt[k];
       }
     }
+    for (const k of Object.keys(llmSlots)) if (llmSlots[k] < now) delete llmSlots[k];
     queue = queue.filter((q) => now - q.seenAt < TICKET_TTL_MS);
 
     const active = () => Object.keys(slots).length;
@@ -50,6 +55,7 @@ export class ConcurrencyLimiter {
       await this.state.storage.put("acquiredAt", acquiredAt);
       await this.state.storage.put("queue", queue);
       await this.state.storage.put("avgHoldMs", avgHoldMs);
+      await this.state.storage.put("llmSlots", llmSlots);
     };
 
     if (url.pathname === "/acquire") {
@@ -112,8 +118,27 @@ export class ConcurrencyLimiter {
       return Response.json({ ok: true, inFlight: active() });
     }
 
+    // 全局 LLM 调用闸：未达上限则发槽，否则告知 busy（调用方退避重试 = 全局削峰）。
+    if (url.pathname === "/llm-acquire") {
+      const cap = Math.max(1, Number(url.searchParams.get("cap")) || 6);
+      if (Object.keys(llmSlots).length < cap) {
+        const id = crypto.randomUUID();
+        llmSlots[id] = now + LLM_SLOT_TTL_MS;
+        await save();
+        return Response.json({ ok: true, id, inFlight: Object.keys(llmSlots).length, cap });
+      }
+      await save();
+      return Response.json({ ok: false, inFlight: Object.keys(llmSlots).length, cap });
+    }
+    if (url.pathname === "/llm-release") {
+      const id = url.searchParams.get("id");
+      if (id) delete llmSlots[id];
+      await save();
+      return Response.json({ ok: true });
+    }
+
     await save();
-    return Response.json({ inFlight: active(), max: MAX_CONCURRENT, queueLen: queue.length });
+    return Response.json({ inFlight: active(), max: MAX_CONCURRENT, queueLen: queue.length, llmInFlight: Object.keys(llmSlots).length });
   }
 }
 
@@ -163,11 +188,11 @@ export async function pollSlot(env: Env, ticket: string): Promise<SlotResult> {
 }
 
 // 当前并发占用 + 队列长度（可观测：admin 面板/排查）。
-export async function concurrencyStatus(env: Env): Promise<{ inFlight: number; max: number; queueLen: number }> {
+export async function concurrencyStatus(env: Env): Promise<{ inFlight: number; max: number; queueLen: number; llmInFlight?: number }> {
   if (!env.CONCURRENCY) return { inFlight: 0, max: MAX_CONCURRENT, queueLen: 0 };
   try {
     const res = await stub(env).fetch("https://limiter/status");
-    return (await res.json()) as { inFlight: number; max: number; queueLen: number };
+    return (await res.json()) as { inFlight: number; max: number; queueLen: number; llmInFlight?: number };
   } catch {
     return { inFlight: 0, max: MAX_CONCURRENT, queueLen: 0 };
   }
@@ -191,6 +216,33 @@ export function refreshSlot(env: Env, slotId?: string): void {
 }
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+// 全局 LLM 闸：跨所有生成/isolate 的在途 LLM 调用上限。满了就退避重试（全局削峰），
+// 等超时或 DO 出错则 fail-open（返回 undefined，不卡死生成）。返回的 id 用于释放。
+export async function acquireLlmGlobal(env: Env, cap: number, maxWaitMs = 30000): Promise<string | undefined> {
+  if (!env.CONCURRENCY) return undefined;
+  const start = Date.now();
+  for (;;) {
+    try {
+      const res = await stub(env).fetch(`https://limiter/llm-acquire?cap=${cap}`);
+      const data = (await res.json()) as { ok: boolean; id?: string };
+      if (data.ok && data.id) return data.id;
+    } catch {
+      return undefined; // DO 出错 → fail-open
+    }
+    if (Date.now() - start >= maxWaitMs) return undefined; // 等超时 → fail-open
+    await sleep(800);
+  }
+}
+
+export async function releaseLlmGlobal(env: Env, id?: string): Promise<void> {
+  if (!id || !env.CONCURRENCY) return;
+  try {
+    await stub(env).fetch(`https://limiter/llm-release?id=${encodeURIComponent(id)}`);
+  } catch {
+    /* 忽略：LLM 槽会 TTL 过期 */
+  }
+}
 
 // 准入（饱和才排队）：没满立即返回 slotId；满了则入队、每 ~2.5s 轮询并通过 onQueue 推「位次+ETA」，
 // 直到拿到槽位 / 被拒 / 超时。把等待放进流里，用户可感知排队进度。

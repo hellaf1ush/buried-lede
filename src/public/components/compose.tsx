@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "preact/hooks";
 import type { CaptionMode, CommandProps, LlmProvider, ToneLevel } from "../types";
 import { FIXTURE_DEMO_URL, STYLE_TEMPLATES } from "../constants";
-import { loadTurnstileScript } from "../lib";
+import { loadTurnstileScript, parseYoutubeVideoId } from "../lib";
 import { Icon } from "../Icon";
 
 export function CommandFields({ command, submitLabel, onSubmit }: { command: CommandProps; submitLabel: string; onSubmit: () => void }) {
@@ -25,6 +25,9 @@ export function CommandFields({ command, submitLabel, onSubmit }: { command: Com
   ];
   const activeMode = modes.find((mode) => mode.value === command.captionMode) ?? modes[0];
   const fixtureLocked = command.captionMode === "fixture"; // 示例字幕 → URL 锁定为演示视频
+  // URL 校验：fixture 模式忽略（锁定演示视频）；否则必须能解析出合法视频 ID，否则禁用「生成」+ 提示。
+  const urlValid = fixtureLocked || parseYoutubeVideoId(command.youtubeUrl) !== null;
+  const urlInvalidShown = !fixtureLocked && command.youtubeUrl.trim().length > 0 && !urlValid;
   const providers: Array<{ value: LlmProvider; label: string; disabled?: boolean }> = [
     { value: "gemini", label: "Gemini" },
     { value: "deepseek", label: "DeepSeek", disabled: !command.deepseekAvailable }
@@ -55,6 +58,7 @@ export function CommandFields({ command, submitLabel, onSubmit }: { command: Com
         {fixtureLocked && (
           <span className="fieldNote">已选「示例字幕」：链接锁定为内置演示视频（Marc Andreessen · a16z）。要换视频，请把「字幕来源」改为「自动」或「自研服务」。</span>
         )}
+        {urlInvalidShown && <span className="fieldNote err">无效的 YouTube 链接，请粘贴形如 https://www.youtube.com/watch?v=… 的地址。</span>}
       </div>
       <div className="fieldBlock">
         <label htmlFor="generation-request">生成要求（自由文本，自动注入并做安全隔离）</label>
@@ -122,7 +126,14 @@ export function CommandFields({ command, submitLabel, onSubmit }: { command: Com
           </span>
           <div className="segmented">
             {providers.map((item) => (
-              <button key={item.value} type="button" className={command.provider === item.value ? "segBtn active" : "segBtn"} disabled={item.disabled} onClick={() => command.onProvider(item.value)}>
+              <button
+                key={item.value}
+                type="button"
+                className={command.provider === item.value ? "segBtn active" : "segBtn"}
+                disabled={item.disabled}
+                title={item.disabled && item.value === "deepseek" ? "DeepSeek 未配置（DEEPSEEK_API_KEY 缺失）" : undefined}
+                onClick={() => command.onProvider(item.value)}
+              >
                 {item.label}
               </button>
             ))}
@@ -175,7 +186,7 @@ export function CommandFields({ command, submitLabel, onSubmit }: { command: Com
         <div className="actionLeft">
           <TurnstileWidget sitekey={command.turnstileSiteKey} onToken={command.onTurnstileToken} resetKey={command.turnstileResetKey} />
         </div>
-        <button className="primaryBtn" type="button" disabled={command.isGenerating} onClick={onSubmit}>
+        <button className="primaryBtn" type="button" disabled={command.isGenerating || !urlValid} onClick={onSubmit}>
           <Icon name="spark" /> {command.isGenerating ? "生成中" : submitLabel}
         </button>
       </div>

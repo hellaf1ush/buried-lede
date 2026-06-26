@@ -36,6 +36,17 @@ export type JobVideoInfo = {
   durationSeconds: number | null;
   description: string;
 };
+// 本次生成的原始请求参数（已过 Turnstile 校验），用于无计划时的整篇换 provider 重生成。
+export type GenParams = {
+  youtubeUrl: string;
+  generationRequest: string;
+  captionMode: string;
+  tone: string;
+  outputLang: string;
+  mode?: string;
+  lang?: string;
+};
+
 export type JobMeta = {
   transcriptPreview: string;
   sourceAudit: unknown;
@@ -158,6 +169,22 @@ export class ContextStore {
     if (!raw) return null;
     try {
       return JSON.parse(raw) as JobMeta;
+    } catch {
+      return null;
+    }
+  }
+
+  // 存本次生成的「已通过 Turnstile 校验的原始参数」——供「Gemini 慢 → 切 DeepSeek」在**计划尚未就绪**时，
+  // 用同一份合法参数 + 缓存字幕整篇重生成（免 Turnstile：参数是服务端存的，非前端注入，无绕过面）。
+  async saveGenParams(jobId: string, params: GenParams): Promise<void> {
+    await this.env.ARTICLE_KV.put(paramsKey(jobId), JSON.stringify(params), { expirationTtl: 60 * 60 * 24 });
+  }
+
+  async getGenParams(jobId: string): Promise<GenParams | null> {
+    const raw = await this.env.ARTICLE_KV.get(paramsKey(jobId));
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as GenParams;
     } catch {
       return null;
     }
@@ -499,6 +526,7 @@ const finalKey = (jobId: string) => `article:${jobId}:markdown`;
 const speakerKey = (jobId: string) => `article:${jobId}:speaker`;
 const resumeKey = (jobId: string) => `article:${jobId}:resume`;
 const metaKey = (jobId: string) => `article:${jobId}:meta`;
+const paramsKey = (jobId: string) => `article:${jobId}:params`;
 
 function parseVideoIdForStorage(url: string): string | null {
   try {

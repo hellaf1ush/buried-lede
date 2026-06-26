@@ -4,7 +4,7 @@ import type { Env } from "../env";
 import { admitWithQueue, refreshSlot, releaseSlot } from "../services/concurrency";
 import { createContextStore, makeStoredEvent } from "../services/context-store";
 import { assertDailyBudget, willCallRealApi } from "../services/llm/budget";
-import { generateFiveWOneH, resolveProviderName } from "../services/llm";
+import { generateFiveWOneH, resolveProviderName, withProviderSwitchTracker, type ProviderName, type ProviderSwitchInfo } from "../services/llm";
 import { CHAPTER_FAILED_MARKER, judgeArticle, mapPool, writeFromPlan, type ResumePlan } from "../services/llm/pipeline";
 import { probeCapacity } from "../services/capacity";
 import { assertRateLimit } from "../services/rate-limit";
@@ -37,13 +37,22 @@ function planStreamResponse(c: Context<{ Bindings: Env }>, jobId: string, plan: 
       let chars = 0;
       let markdown = "";
       let lastSavedChars = 0;
+      let actualProvider: ProviderName = provider;
+      const switchHistory: ProviderSwitchInfo[] = [];
 
       const emit = async (type: Parameters<typeof events.write>[0], payload: Record<string, unknown>) => {
         const seq = events.write(type, payload);
         await contextStore.appendEvent(makeStoredEvent(jobId, seq, type, payload));
       };
 
+      const onProviderSwitch = (info: ProviderSwitchInfo) => {
+        switchHistory.push(info);
+        actualProvider = info.to;
+        Promise.resolve(emit("provider_switched", { ...info, actualProvider })).catch(() => undefined);
+      };
+
       try {
+        await withProviderSwitchTracker(onProviderSwitch, async () => {
         // 并发准入（饱和才排队）：续写/重写也走同一队列，公平；满了在流里推「排队中第 N 位」。
         if (willCallRealApi(provider, c.env)) {
           const admitted = await admitWithQueue(c.env, (info) => events.write("queue", info));
@@ -84,7 +93,8 @@ function planStreamResponse(c: Context<{ Bindings: Env }>, jobId: string, plan: 
           try {
             events.write("stage", { stage: "judge" });
             const score = await judgeArticle(markdown, plan.requirements, provider, c.env);
-            const usedModel = provider === "deepseek" ? "deepseek-chat" : c.env.GEMINI_MODE === "real" ? "Gemini（多模型自动择优）" : "gemini (mock)";
+            // 文案与实际 provider 一致；不再用「多模型自动择优」误导。
+            const usedModel = actualProvider === "deepseek" ? "deepseek-chat" : c.env.GEMINI_MODE === "real" ? "Gemini" : "gemini (mock)";
             await emit("score", { ...score, model: usedModel } as unknown as Record<string, unknown>);
           } catch {
             /* 自检失败不影响文章 */
@@ -92,7 +102,7 @@ function planStreamResponse(c: Context<{ Bindings: Env }>, jobId: string, plan: 
         }
 
         const failedSections = markdown.split(CHAPTER_FAILED_MARKER).length - 1;
-        await emit("done", { status: "completed", chars, articleTitle: plan.title, degraded: failedSections > 0, failedSections });
+        await emit("done", { status: "completed", chars, articleTitle: plan.title, degraded: failedSections > 0, failedSections, actualProvider, providerSwitchCount: switchHistory.length });
 
         // 预生成全部章节 5W1H（与 /generate 一致）：换 provider 重写后，5W1H 也用新 provider 重出。
         if (willCallRealApi(provider, c.env) && markdown.trim() && sections.length) {
@@ -112,6 +122,7 @@ function planStreamResponse(c: Context<{ Bindings: Env }>, jobId: string, plan: 
             }
           });
         }
+        }); // 闭合 withProviderSwitchTracker
       } catch (error) {
         const appError = toAppError(error);
         await contextStore.markFailed(jobId, appError.code, appError.message, markdown);
@@ -155,10 +166,16 @@ jobsRoutes.post("/jobs/:jobId/resume", async (c) => {
     return c.json(toAppError(error).toResponse(), 429);
   }
 
+  // 允许带 provider 覆盖 plan.provider——「切 DS 续写」走这条：未完成章节用新 provider 写，已完成章节直接回放（不重写）。
+  const body = (await c.req.json().catch(() => ({}))) as { provider?: string };
   const store = createContextStore(c.env);
   const plan = await store.getResumePlan(jobId);
   if (!plan) {
     return c.json({ error: { code: "not_resumable", message: "该任务没有可续传的生成计划（可能已过期、或不是多阶段生成）。请重新生成。" } }, 404);
+  }
+  if (typeof body.provider === "string") {
+    plan.provider = resolveProviderName(body.provider, c.env);
+    await store.saveResumePlan(jobId, plan); // 持久化新 provider：后续再 resume 也用它
   }
   const resumedFrom = plan.items.filter((item) => item.status === "done").length;
   if (plan.items.length - resumedFrom === 0) return c.json({ ok: true, nothingToResume: true });
@@ -180,12 +197,16 @@ jobsRoutes.post("/jobs/:jobId/rerun", async (c) => {
 
   const body = (await c.req.json().catch(() => ({}))) as { provider?: string };
   const store = createContextStore(c.env);
+  const provider = resolveProviderName(typeof body.provider === "string" ? body.provider : undefined, c.env);
   const plan = await store.getResumePlan(jobId);
   if (!plan) {
-    return c.json({ error: { code: "not_resumable", message: "还没到可重写阶段（生成计划未就绪）。请稍候，或在表单切换模型重新生成。" } }, 404);
+    // 计划尚未就绪（慢在上游 / Gemini 生成已被中止，计划永不会建好）→ 不能热切换。返回已存的原始参数，
+    // 让前端用同一份合法参数 + 缓存字幕，在表单整篇用新 provider 重生成（CF 不允许 worker 自调本路由，
+    // 故不在服务端 self-fetch）。前端据此**无缝**预填并重跑，用户无需手敲参数。
+    const params = await store.getGenParams(jobId);
+    return c.json({ error: { code: "not_resumable", message: "规划尚未就绪，已切到所选模型，正在用缓存字幕整篇重生成…" }, fallbackParams: params ?? null }, 409);
   }
 
-  const provider = resolveProviderName(typeof body.provider === "string" ? body.provider : undefined, c.env);
   plan.provider = provider; // 换 provider
   for (const item of plan.items) {
     item.status = "pending"; // 全量重写（复用 heading/切片/要点，不重抓不重规划）

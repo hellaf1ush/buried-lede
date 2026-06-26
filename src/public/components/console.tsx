@@ -17,10 +17,10 @@ import { formatPayload, formatTime, formatTransport, parseSourceAudit } from "..
 import { Icon } from "../Icon";
 import type { IconName } from "../Icon";
 import { markdownToSafeHtml } from "../../utils/sanitize";
-import { SideAudit, SideFiveW, SideTranscript } from "./reading";
+import { SideAudit, SideFiveW, SideTranscript, SideVideoInfo } from "./reading";
 
 // 控制台「字幕调试」：只拉字幕、不生成文章，方便用多个视频快速验证抓取链路。
-export function TranscriptDebugPanel({ token, notify }: { token: string; notify: Notify }) {
+export function TranscriptDebugPanel({ token, notify, onUnauthorized }: { token: string; notify: Notify; onUnauthorized: () => void }) {
   const [url, setUrl] = useState("https://www.youtube.com/watch?v=xRh2sVcNXQ8");
   const [mode, setMode] = useState<CaptionMode>("service");
   const [result, setResult] = useState<TranscriptDebugResult | null>(null);
@@ -37,6 +37,10 @@ export function TranscriptDebugPanel({ token, notify }: { token: string; notify:
     try {
       const query = `v=${encodeURIComponent(url)}&mode=${mode}`;
       const response = await fetch(`/api/admin/transcript?${query}`, { headers: { Authorization: `Bearer ${token}` } });
+      if (response.status === 401) {
+        onUnauthorized();
+        throw new Error("登录已失效，请重新登录");
+      }
       const data = (await response.json()) as TranscriptDebugResult;
       setResult(data);
       notify(data.ok ? `字幕拉取成功 · ${data.elapsedMs ?? "-"} ms` : `拉取失败 · ${data.error?.code ?? "-"}`);
@@ -92,7 +96,7 @@ export function TranscriptDebugPanel({ token, notify }: { token: string; notify:
   );
 }
 
-export function ConsolePage(props: { token: string; capabilities: Capabilities | null; notify: Notify; onOpenWorkspace: () => void }) {
+export function ConsolePage(props: { token: string; capabilities: Capabilities | null; notify: Notify; onOpenWorkspace: () => void; onUnauthorized: () => void }) {
   const [activeTab, setActiveTab] = useState<ConsoleTab>("history");
   const [jobs, setJobs] = useState<AdminJob[]>([]);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
@@ -100,6 +104,7 @@ export function ConsolePage(props: { token: string; capabilities: Capabilities |
   const [globalEvents, setGlobalEvents] = useState<AdminGlobalEvent[]>([]);
   const [systemStatus, setSystemStatus] = useState<AdminSystemStatus | null>(null);
   const [snapshot, setSnapshot] = useState<JobSnapshot | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false); // 选中作业 → 拉详情时的加载态（否则看着像卡死）
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -117,6 +122,12 @@ export function ConsolePage(props: { token: string; capabilities: Capabilities |
 
   async function adminFetch(path: string) {
     const response = await fetch(path, { headers: { Authorization: `Bearer ${props.token}` } });
+    // 401：token 失效（如管理员改了密码而前端 sessionStorage 还存的旧 token）→ 主动清登录态 + 弹登录框，
+    // 避免用户看到一片"Admin request failed: 401"还不知所措。
+    if (response.status === 401) {
+      props.onUnauthorized();
+      throw new Error("登录已失效，请重新登录");
+    }
     if (!response.ok) throw new Error(`Admin request failed: ${response.status}`);
     return response;
   }
@@ -136,6 +147,9 @@ export function ConsolePage(props: { token: string; capabilities: Capabilities |
   async function loadJobDetail(jobId: string) {
     try {
       setError(null);
+      setDetailLoading(true);
+      setSnapshot(null); // 清掉上一条，避免新作业加载时还显示旧正文
+      setEvents([]);
       const [eventsResponse, snapshotResponse] = await Promise.all([
         adminFetch(`/api/admin/jobs/${encodeURIComponent(jobId)}/events`),
         fetch(`/api/jobs/${encodeURIComponent(jobId)}/snapshot`)
@@ -145,6 +159,8 @@ export function ConsolePage(props: { token: string; capabilities: Capabilities |
       setSnapshot(snapshotResponse.ok ? ((await snapshotResponse.json()) as JobSnapshot) : null);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "无法读取 job 详情");
+    } finally {
+      setDetailLoading(false);
     }
   }
 
@@ -203,7 +219,7 @@ export function ConsolePage(props: { token: string; capabilities: Capabilities |
         {activeTab === "history" && (
           <>
             <JobHistoryPanel jobs={jobs} selectedJobId={selectedJobId} error={error} onRefresh={loadJobs} onSelect={setSelectedJobId} notify={props.notify} />
-            <JobSnapshotPanel selectedJob={selectedJob} snapshot={snapshot} events={events} />
+            <JobSnapshotPanel selectedJob={selectedJob} snapshot={snapshot} events={events} loading={detailLoading} />
           </>
         )}
 
@@ -269,7 +285,7 @@ export function ConsolePage(props: { token: string; capabilities: Capabilities |
           </ConsoleWidePanel>
         )}
 
-        {activeTab === "transcript" && <TranscriptDebugPanel token={props.token} notify={props.notify} />}
+        {activeTab === "transcript" && <TranscriptDebugPanel token={props.token} notify={props.notify} onUnauthorized={props.onUnauthorized} />}
 
         {activeTab === "settings" && (
           <ConsoleWidePanel title="系统设置" description="只读运行状态，不展示 secret 原文。" onRefresh={loadSystemStatus} error={error} notify={props.notify}>
@@ -327,7 +343,7 @@ export function JobHistoryPanel(props: {
   );
 }
 
-export function JobSnapshotPanel(props: { selectedJob: AdminJob | null; snapshot: JobSnapshot | null; events: AdminEvent[] }) {
+export function JobSnapshotPanel(props: { selectedJob: AdminJob | null; snapshot: JobSnapshot | null; events: AdminEvent[]; loading?: boolean }) {
   const jobId = props.selectedJob?.id ?? null;
   const [summaries, setSummaries] = useState<Record<string, FiveWOneH>>({});
   const [fivewOpen, setFivewOpen] = useState<string | null>(null);
@@ -387,32 +403,36 @@ export function JobSnapshotPanel(props: { selectedJob: AdminJob | null; snapshot
         </div>
       </div>
 
-      {props.snapshot?.markdown ? (
+      {props.loading ? (
+        <div className="paperGen">
+          <div className="paperGenHead">
+            <span className="loadSpinner" />
+            <span>正在拉取作业正文、事件与快照…</span>
+          </div>
+        </div>
+      ) : props.snapshot?.markdown ? (
         <div className="snapGrid">
           <div className="snapPaper">
             <div className="paper" dangerouslySetInnerHTML={{ __html: markdownToSafeHtml(props.snapshot.markdown) }} />
           </div>
-          <div>
-            {/* 视频信息 + 来源审计 + 字幕原文：与工作台/历史一致 */}
-            {props.snapshot.videoInfo && (props.snapshot.videoInfo.title || props.snapshot.videoInfo.channel || props.snapshot.videoInfo.description) && (
-              <div className="sideCard quiet" style={{ marginBottom: "12px" }}>
-                <div className="sideHead"><h3>视频信息</h3></div>
-                {props.snapshot.videoInfo.title && <div className="dRow"><Icon name="doc" /><span className="k">标题</span><span className="v">{props.snapshot.videoInfo.title}</span></div>}
-                {props.snapshot.videoInfo.channel && <div className="dRow"><Icon name="spark" /><span className="k">频道</span><span className="v">{props.snapshot.videoInfo.channel}</span></div>}
-                {props.snapshot.videoInfo.description && <pre className="videoDesc">{props.snapshot.videoInfo.description}</pre>}
-              </div>
-            )}
-            {parseSourceAudit(props.snapshot.sourceAudit) && <div style={{ marginBottom: "12px" }}><SideAudit source={parseSourceAudit(props.snapshot.sourceAudit)} /></div>}
-            {props.snapshot.transcriptPreview && <div style={{ marginBottom: "12px" }}><SideTranscript preview={props.snapshot.transcriptPreview} segmentCount={null} /></div>}
+          <div className="readSide">
+            {/* 统一顺序（与生成结果页一致）：5W1H → 视频信息 → 来源审计 → 字幕原文 → 事件流（控制台特有，置末） */}
             <SideFiveW sections={props.snapshot.sections ?? []} summaries={summaries} fivewOpen={fivewOpen} onToggle={toggleFiveW} />
-            <h3 style={{ fontFamily: "var(--font-read)", fontSize: "14px", margin: "20px 0 12px", color: "var(--muted)" }}>事件流</h3>
-            {props.events.slice(-8).map((event) => (
-              <div className="eventRow" key={event.seq}>
-                <span className="seq">{event.seq}</span>
-                <strong>{event.type}</strong>
-                <small>{formatTime(event.createdAt)}</small>
+            <SideVideoInfo info={props.snapshot.videoInfo ?? null} />
+            {parseSourceAudit(props.snapshot.sourceAudit) && <SideAudit source={parseSourceAudit(props.snapshot.sourceAudit)} />}
+            {props.snapshot.transcriptPreview && <SideTranscript preview={props.snapshot.transcriptPreview} segmentCount={null} />}
+            <div className="sideCard quiet">
+              <div className="sideHead"><h3>事件流</h3><span className="badge">{props.events.length}</span></div>
+              <div className="eventScroll">
+                {props.events.slice(-12).reverse().map((event) => (
+                  <div className="eventRow" key={event.seq}>
+                    <span className="seq">{event.seq}</span>
+                    <strong>{event.type}</strong>
+                    <small>{formatTime(event.createdAt)}</small>
+                  </div>
+                ))}
               </div>
-            ))}
+            </div>
           </div>
         </div>
       ) : (

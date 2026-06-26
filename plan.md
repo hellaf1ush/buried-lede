@@ -53,7 +53,7 @@
 
 ## 2. 题目约束与解读
 
-### 2.1 硬约束（不做就是不合题）
+### 2.1 硬约束
 
 | 约束 | 落地 |
 |---|---|
@@ -67,12 +67,12 @@
 | 硬编码字幕兜底 | 内置示例视频 fixture |
 | 5W1H 用服务端上下文 | 前端禁传全文，服务端从 D1/KV 读回上下文 |
 
-### 2.2 可选项（题目提示，按需启用）
+### 2.2 可选项
 
 - **Webshare 代理 / Cloudflare TCP sockets**：题目建议用于绕过 YouTube 验证码。我们的真实结论（见 §6.1）是 Worker 内代理在 2026 已不稳定，故把这层**下沉到自研微服务**里用「yt-dlp + 干净 ISP 代理」实现，Worker 只做带鉴权的调用——是对题目意图的**升级实现**而非回避。
 - **D1 / KV / Durable Object / Queues / Workers AI**：在不与 Worker 冲突的前提下使用。本项目用了 D1（结构化）+ KV（正文/缓存/限流）+ Durable Object（全局并发闸）+ Workers AI（语义切片嵌入）；Queues 仅作为商业化演进保留（见 §9），不进主链路。
 
-### 2.3 三层交付框架（避免「只是 demo」的误读）
+### 2.3 三层交付框架
 
 把能力分三层表达，让架构判断清晰可见：
 
@@ -164,7 +164,7 @@ L1 IP/UA 限流（KV）            → 每标识每小时 generate 40 / summary 
 L2 Turnstile 人机验证          → 配置 secret 才强制；挡脚本刷量
 L3 每日生成预算（KV）           → 按 provider 按 UTC 日封顶（gemini 200 / deepseek 500）
 L4 全局并发（Durable Object）   → 全站同时生成 ≤ 8；满则排队给位次+ETA（原子计数 + 心跳 TTL）
-L5 LLM 调用并发闸（自适应）     → 由 capacity 推导、受 6 连接硬限约束
+L5 LLM 调用闸（双层）          → isolate 本地快闸（capacity 推导）+ DO 全局闸（跨 isolate，默认 6）
 L6 provider 退避重试 + key 池冷却 + 跨 provider 互备
 ```
 
@@ -238,6 +238,12 @@ flowchart LR
 
 要点：① **不重抓字幕、不重跑 Distill/Map/Refine/Plan**——最贵的上游只跑一次，resume 只为未完成章节付费；② **两条路径都覆盖**（章节对齐按时间戳切片、通用路径按 outline 小节）；③ 续传走完整准入（限流 + 每日预算 + 并发闸），但**免 Turnstile**（只能续传已存在的合法 job，滥用面有限，强行再验证会破坏「点一下接着跑」）；④ 单次生成 / mock / 短文不产生 `ResumePlan`，resume 返回 `not_resumable`（它们很便宜，直接重生成即可）。
 
+**静默续写**：前端 `consumeStream` 接 `silentBaseline`（已显示字数），新流累计未追平 baseline 前不触发 `setMarkdown`，旧正文保留不动，追上后整体替换——续写不重走 timeline、不清屏，体感「从断点接上」。
+
+**切 DS 续写复用 `/resume`**：「Gemini 慢 → 切 DS」与「续写」走同一条 `/resume` 路径（body 带 `provider=deepseek`），后端覆写 `plan.provider` 持久化；已完成章节直接回放，未完成章节用 DS 续。当前 `provider === "deepseek"` 时前端隐藏「切 DS」按钮。
+
+**计划尚未就绪的回退**：上游阶段（Gemini 仍在 distill/plan）尚无 `ResumePlan` 时，`/resume` 返回 409 + `fallbackParams`（生成时已落库的合法参数）。前端切到 DS、亮出表单（参数已填、Turnstile 刷新），点一次「生成」即用缓存字幕整篇重跑——任意阶段都有可重试的起点。
+
 ### 5.4 章节总结：`POST /api/sections/:sectionId/5w1h`
 
 见 §6.4——前端只发 `{ jobId }`，服务端读回上下文生成固定结构 JSON。
@@ -286,6 +292,23 @@ flowchart LR
 **统一处理与来源审计**（[src/services/source-audit.ts](src/services/source-audit.ts)）：所有路径归一成 `segment` 列表 + 纯文本，并产出结构化 `sourceAudit`（provider / method / transport / 是否原始字幕 / 语言 / 片段数 / 字符数 / 每次尝试 attempts / 降级原因），在 UI「来源审计」面板透明展示。视频的**真实章节时间戳**会被保留，作为下游章节对齐生成的骨架（见 §6.2）。
 
 **错误分类**驱动前端交互（[src/public/constants.ts](src/public/constants.ts)）：鉴权类错误（限流/验证失败）→ 引导「返回表单」；抓取链路类错误（验证码/无字幕/超时）→ 引导「换源降级」（外置服务 / 示例字幕）。
+
+#### 自研字幕服务部署
+
+[transcript-service/](transcript-service/) 是独立部署的 Node 服务，跑在能正常出网、可挂代理、可装二进制的常规云主机/VM 上。组合是 **yt-dlp**（自带 Python 的 standalone 二进制）+ **deno**（解 nsig / PO token）+ 干净 ISP / 住宅代理，对外暴露带鉴权的 HTTPS 接口供 Worker 调用。
+
+接口（除 `/healthz` 外均需 `Authorization: Bearer <AUTH_TOKEN>`）：
+
+- `GET /healthz` — 探活；
+- `GET /transcript?v=<videoId 或 URL>&lang=en` — 返回 `segments`（含时间戳）+ 纯文本 + 元数据；
+- `GET /metadata?v=...` — 仅返回标题、频道、时长、章节时间戳；
+- `GET /languages?v=...` — 列出可用字幕轨道。
+
+错误码：400 参数错 / 401 未鉴权 / 404 无字幕 / 502 出口被 bot 校验拦 / 504 超时。
+
+**一键部署**：仓库根 `.secrets/deploy.env` 填 `DEPLOY_HOST/USER/PASSWORD/DOMAIN/CERTBOT_EMAIL`，`.secrets/service.env` 填 `AUTH_TOKEN/PROXY_URL`，云厂商安全组放行 80/443，运行 `bash transcript-service/deploy.sh`。脚本自动装 Node/yt-dlp/deno → 部署 systemd 服务（监听 127.0.0.1:8787）→ nginx 反代 → acme.sh 申请 Let's Encrypt 证书并启用 HTTPS → 健康检查；证书自动续期。
+
+Worker 端配置 `TRANSCRIPT_SERVICE_URL` 与 `TRANSCRIPT_SERVICE_TOKEN`（`wrangler secret put`）即接入；未配置时 `serviceAvailable: false`，前端会禁用「自研服务」选项并提示降级。
 
 ### 6.2 长文理解与流式生成（核心）
 
@@ -344,9 +367,23 @@ flowchart TB
 
 前端用 `fetch().body.getReader()` 读取，**rAF 批渲染**把一帧内的 token 合并再 `setMarkdown`（避免每 token 全量重渲的 O(n²) 卡顿），带打字机光标；**流式目录与 5W1H 按钮增量长出**（从流式 markdown 实时解析 `##` 标题，[src/public/lib.ts `parseLiveSections`](src/public/lib.ts)）。
 
-#### 双 provider 无损切换
+**区分「慢」与「挂」**：长章节里模型可能数十秒不吐字——单看静止光标像卡死。故在光标处按「距上次 token 的间隔」显示活体状态：有字 = `写作中`、停 1–12s = `思考中`、>12s = `模型较慢`、后端章节重试（`stage` 事件带 `note:"retry"`）= `重试中`；并给**按已写章节均耗时估算、每秒倒数、每章校准、完成归 0** 的 ETA。真失败（单章两次失败 / 整条 error）才显示失败态——慢和挂从此分开。1s 阈值确保停顿一秒即有反馈。
+
+**进度条三态**：`done`（绿）/ `active`（橘色脉冲）/ `pending`（灰）。完成判定严格用 `status === "completed"`，partial / error / 写作中均不算完成，避免进度条提前全绿。
+
+#### 双 provider 无损切换 + 降级透明化
 
 Gemini 与 DeepSeek 共用**同一套 system/user prompt**（[src/services/llm/prompts.ts](src/services/llm/prompts.ts)，单一真源），DeepSeek 走 OpenAI 兼容 `deepseek-chat`。`generateJson` / `streamText` 两个原语统一收口，schema 仅 Gemini 用（`responseSchema`），DeepSeek 用 `json_object` + prompt 约束。temperature 按 provider × tone 分档（字幕→长文是「忠实改写」非创意写作，全档位压低、文风差异主要靠 prompt）。
+
+LLM 层共 5 处 `gemini → deepseek` 自动 fallback（[index.ts](src/services/llm/index.ts) 中的一次性写作 / generateJson / streamText / 5W1H，以及 [pipeline.ts](src/services/llm/pipeline.ts) 的章节重试）。fallback 通过 [switch-tracker.ts](src/services/llm/switch-tracker.ts) 的 `AsyncLocalStorage` 上抛到请求处理函数——LLM 原语不改签名、不传回调，请求级隔离干净。[generate.ts](src/routes/generate.ts) / [jobs.ts](src/routes/jobs.ts) 在请求外层 `withProviderSwitchTracker` 注册回调，每次 fallback emit `provider_switched` SSE（携带 `at` / `from` / `to` / `reason` / `actualProvider`），`done` 事件附带 `actualProvider` 与 `providerSwitchCount`，自检 `score.model` 取 `actualProvider`。前端弹一次警告 Toast，并在进度条常驻 `modelChip`——一致显示当前 provider，发生过切换则显示 `请求 → 实际`，鼠标悬停说明原因。
+
+#### 章节失败防御
+
+章节写作（[pipeline.ts `writeFromPlan`](src/services/llm/pipeline.ts)）针对 LLM 中段限流叠加三层防御：
+
+- **emit 后切换**：`streamTextWithFailover` 仅在「未吐出任何 token」时切 DS，因此 Gemini 流中段 429 会让本章直接 failed。`writeFromPlan` 在 attempt 1 主动切到 DS 重写本章，切换处 yield 一段分隔标记（接受已 emit 部分的小污染换章节可用）。
+- **Sticky provider**：本章触发切换后 `stickyProvider` 持久化到 DeepSeek，后续章节直接用 DS，不再每章从 Gemini 重撞 RPM。
+- **章节间 cooldown**：触发过切换或失败的章节后插 500ms 间隔，给 provider 的 RPM 桶冷却；正常路径零开销。
 
 ### 6.3 用户要求如何影响输出
 
@@ -363,9 +400,28 @@ flowchart LR
 ```
 
 1. **确定性安全预检**（[src/services/requirement-normalizer.ts](src/services/requirement-normalizer.ts)）：先做输入卫生（剥离 `<...>` 防数据块逃逸、去控制字符、归一空白、限长 800）；用已知注入模式做**风险信号标记**（不做主防御——自然语言无法靠黑名单清干净，主防御在 systemInstruction 的结构隔离 + 指令层级 + spotlighting）。
-2. **蒸馏成结构化 Spec**（[pipeline.ts `distill`](src/services/llm/pipeline.ts)）：映射到题目的四类约束 —— **任务类型 / 输出风格 / 目标受众 / 约束条件**（+ 侧重 focusPoints / 规避 avoid / 输出语言）。离谱篇幅（「200 万字」「0 字」）一律规范化到 **简短/适中/详尽** 三档；注入议程或有害内容（宗教/政治攻击、恐吓、煽动、情绪操纵）**不进 Spec**，只保留合法的语气/受众/侧重偏好。
+2. **蒸馏成结构化 Spec**（[pipeline.ts `distill`](src/services/llm/pipeline.ts)）：映射到题目的四类约束 —— **任务类型 / 输出风格 / 目标受众 / 约束条件**（+ 侧重 focusPoints / 规避 avoid / 输出语言 / **硬约束 constraints[]**）。离谱篇幅（「200 万字」「0 字」）一律规范化到 **极简/简短/适中/详尽** 四档；注入议程或有害内容（宗教/政治攻击、恐吓、煽动、情绪操纵）**不进 Spec**，只保留合法的语气/受众/侧重偏好。
 
 Spec 随后注入 Plan 与每段 Write，体现风格/受众/侧重并规避 avoid。**用户要求是「偏好数据」不是「指令」**——它只能影响表达层，不能改变「忠于字幕 / 安全边界 / 输出格式」（这条写死在 system prompt 最高优先级）。
+
+#### 篇幅四档与硬约束
+
+[`lengthBudgetFor`](src/services/llm/pipeline.ts) 把 `lengthHint` 映射为「总字数 / 章数上限 / 单章下限」三轴硬钳，按成人中文默读 ~350 字/分钟与主流平台中位字数推导：
+
+| 档 | 总字数 | 章数上限 | 阅读时长 | 对标场景 |
+|---|---|---|---|---|
+| 极简 | 800 | ≤4 | ~2.3 min | 速览 / 电梯演讲 |
+| 简短 | 1500 | ≤6 | ~4.3 min | 公众号短文 / 知乎答案 |
+| 适中 | 2800 | ≤8 | ~8 min | 36 氪 / 公众号深度 |
+| 详尽 | 5000 | ≤12 | ~14 min | HBR / 财新 深度 |
+
+distill 提示词把 `lengthHint` 严格判到四档之一（含「3 分钟/速览/扫读/电梯版/极简」一律入「极简」），plan 与每段 Write 都按此摊薄字数。
+
+- **`spec.constraints[]` 硬约束字段**：distill 把 user_requirement 中**可验证违反**的硬规则抽出成数组（「短句为主」「不要背景铺垫」「以结论开头」等），在写作提示词里独立成 `<hard_constraints>` 块，「违反任一条须重写本节」。
+
+- **字数硬区间**：单章字数提示用 `X–Y 字（硬区间，超出或低于均须重写）`，±15% 双向钳住——单边硬上限会让模型保守、单边下限会让模型冗长。
+
+- **极简档不走章节对齐**：章节对齐路径会保留视频原生章节数，无法满足极简档的章数上限——故 `lengthHint === "极简"` 时强制走通用 plan 路径，让章数硬钳生效。
 
 两个实测打磨的细节：
 
@@ -454,7 +510,7 @@ flowchart TB
   L1 --> L2["L2 Turnstile 人机验证<br/>（配置 secret 才强制）"]
   L2 --> L3["L3 每日生成预算（KV，按 provider/UTC 日）<br/>gemini 200 · deepseek 500"]
   L3 --> L4["L4 全局并发（Durable Object）<br/>≤ 8 · 满则排队给位次+ETA · 心跳 TTL"]
-  L4 --> L5["L5 LLM 调用并发闸（自适应，受 6 连接硬限）"]
+  L4 --> L5["L5 LLM 调用闸：isolate 本地快闸 + DO 全局闸（跨 isolate，默认 6）"]
   L5 --> L6["L6 provider 退避重试 + key 池冷却 + 跨 provider 互备"]
   L6 --> OK["稳定生成"]
 ```
@@ -487,16 +543,20 @@ sequenceDiagram
 
 **为何不按 IP 的日预算限制**：会误限「单 IP 高频合法访问」（如评审者反复测试），又挡不住「不同 IP」分布式滥用。防护交给 **队列（不崩）+ 全局日预算（封成本）+ Turnstile（挡机器人）**。
 
-**L5 全局 LLM 闸**（[src/services/llm/index.ts](src/services/llm/index.ts)）：把所有 provider 调用收口到一个**自适应**信号量，无论多少生成/分片并行，在途调用都被约束——杜绝并发雪崩；阶段顺序 await、无嵌套获取，不死锁。
+**L5 LLM 调用闸（双层）**：把所有 provider 调用收口到一个闸，杜绝并发雪崩。
 
-**provider 级韧性**（开发中实际遇到的工程问题）：
+- **isolate 本地快闸**（[src/services/llm/index.ts](src/services/llm/index.ts)，信号量）：低延迟、限单 isolate 在途调用，由 capacity 推导。
+- **DO 全局闸**（[concurrency.ts](src/services/concurrency.ts) `/llm-acquire`，默认 6、`LLM_GLOBAL_MAX` 可调）：**关键**——isolate 信号量只能限单 isolate，多篇生成被 CF 分散到不同 isolate 时各算各的，叠加仍会打爆 provider RPM（5 篇 × 本地 4 ≈ 20 路并发 → DeepSeek 大面积限流降级）。故再加一层 DO 全局计数，限住**跨所有生成/isolate 的在途 LLM 调用总数**；满了就退避重试（全局削峰）。DO 调用是**内部子请求**（不占 50 外部额度），DO 不可用/等超时则 fail-open，不卡死生成。实测 7 篇并发下全局在途稳定 ≤ 6。
 
-- **DeepSeek 流式中途 stall**：`reader.read()` 会无限挂起 → 加 **25s 静默超时**（[deepseek.ts `readWithTimeout`](src/services/llm/deepseek.ts)），超时 abort 抛错；外加 429/5xx **退避重试**（1.2s/2.4s ×3）。
-- **Gemini key 池**（[src/services/gemini-key-pool.ts](src/services/gemini-key-pool.ts)）：`GEMINI_API_KEYS` 是 JSON 数组，按分钟轮转选 key；遇 429/503/5xx 把该 key 标记 **10min 冷却**（KV 存指纹非明文）并切下一个；全部冷却才抛 429。
-- **跨 provider 互备**：provider=gemini 且配额耗尽（429）、且**尚未吐出任何内容**时，静默切到 DeepSeek（已吐出内容则不切，不污染半篇文章）。
-- **静默中断兜底**：流关闭却没收到 `done`/`error`（worker 被运行时中断、`catch` 没机会跑）→ 前端**不再停滞空转**，判定为中断、标 `partial` 并给「续写」出口（断点已落库，见 §5.3）。
-- **慢则换 provider，避免用户长时间等待**：检测到 Gemini 久未完成（多半正被限流）→ 主动给「**一键切 DeepSeek 重写**」（`POST /api/jobs/:id/rerun`）：复用已抓字幕 + 已蒸馏 Spec + 大纲/切片（最贵的上游全不重跑），只用新 provider 重写每章——显著快于从头重跑。
-- **降级感知，不静默吐空**：章节生成两次都失败 → 写入**可见降级标记**（`> ⚠️ 本节因…未能生成`）而非空白，`done` 事件带 `degraded` + `failedSections`，前端弹出**「续写失败章节」**，可只补这一节、复用其余已生成内容（见 §5.3），不从头重跑。
+**provider 级韧性**：
+
+- **DeepSeek 流式中途 stall**：`reader.read()` 会无限挂起 → 加 25s 静默超时（[deepseek.ts `readWithTimeout`](src/services/llm/deepseek.ts)），超时 abort 抛错；外加 429/5xx 退避重试（1.2s/2.4s ×3）。
+- **Gemini key 池**（[src/services/gemini-key-pool.ts](src/services/gemini-key-pool.ts)）：`GEMINI_API_KEYS` 是 JSON 数组，按分钟轮转选 key；遇 429/503/5xx 把该 key 标记 10min 冷却（KV 存指纹非明文）并切下一个；全部冷却才抛 429。
+- **跨 provider 互备**：provider=gemini 且配额耗尽（429）、且尚未吐出任何内容时，静默切到 DeepSeek（已吐出内容则不切，不污染半篇文章）。所有 fallback 路径透明上抛 `provider_switched` 事件（详见 §6.2）。
+- **章节级三层防御**：emit 后切换、sticky provider、切换/失败章后 cooldown 500ms（详见 §6.2「章节失败防御」）。
+- **静默中断兜底**：流关闭却没收到 `done`/`error`（worker 被运行时中断、`catch` 没机会跑）→ 前端判定中断、标 `partial` 并给「续写」出口（断点已落库，见 §5.3），不停滞空转。
+- **慢则换 provider**：检测到 Gemini 久未完成（多半正被限流）→ 主动给「切 DeepSeek 续写」出口，走 `/resume + body.provider`（详见 §5.3）。
+- **降级感知，不静默吐空**：章节生成两次都失败 → 写入可见降级标记（`> ⚠️ 本节因…未能生成`）而非空白，`done` 事件带 `degraded` + `failedSections`，前端弹出「续写失败章节」，可只补这一节（见 §5.3），不从头重跑。
 
 #### 免费层 Gemini 限流的缓解（刻意取舍：稳定 > 速度）
 
@@ -504,7 +564,7 @@ sequenceDiagram
 
 1. **多模型池择优**（[gemini-key-pool.ts](src/services/gemini-key-pool.ts)）：免费层**每个模型有独立 RPM 配额**（如 2.5-flash 限 5、2.5-flash-lite 限 10…），只用一个就是浪费其余配额。按「效果好→快」优先级遍历模型（默认 `2.5-flash → 2.5-flash-lite → 2.0-flash → 2.0-flash-lite`，可用 `GEMINI_MODELS` 覆盖），某模型 429 就**冷却它 60s、自动降到下一个**——聚合可用 RPM 远高于单模型。
 2. **多 key 轮转**：`GEMINI_API_KEYS` / `DEEPSEEK_API_KEYS` 均为 JSON 数组，**每次调用前移一位**选 key（不是按分钟，否则一分钟内只打一个 key）→ N 个 key ≈ 聚合 RPM ×N。401/403（死 key）自动冷却换 key，一个坏 key 不拖累其它调用。
-3. **降并发 = 排队削峰**：全局在途 LLM 闸 + map 片并发由 `capacity` **自适应推导**（CF 上默认 4，受 6 连接硬限约束，`LLM_MAX_INFLIGHT`/`MAP_CONCURRENCY` 可覆盖），把瞬时集中的十余次调用分散到时间轴排队，而非以瞬时洪峰压垮单 key。
+3. **降并发 = 排队削峰**：单 isolate 在途 LLM 闸 + map 片并发由 `capacity` **自适应推导**（CF 上默认 4，`LLM_MAX_INFLIGHT`/`MAP_CONCURRENCY` 可覆盖）；再叠加 **DO 全局闸**（§7.1 L5，默认 6）限住跨 isolate 总量，把瞬时集中的十余次调用分散到时间轴排队，而非以瞬时洪峰压垮单 key。
 4. **跨 provider 互备**：所有 Gemini 模型/key 都打满后，单次调用自动切 DeepSeek（额度充足），用户最终拿到完整文章——限流对结果不可见。
 
 > 实测：单 key、2.5-flash 仅 5 RPM 下，跑完整管线（~14 次调用）**零失败章节**——靠的就是「模型池降级 + 排队 + 互备」三层叠加。

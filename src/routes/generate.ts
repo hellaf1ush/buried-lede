@@ -12,6 +12,7 @@ import {
 import { FiveWOneHSchema } from "../schemas/five-w-one-h";
 import { assertDailyBudget, willCallRealApi } from "../services/llm/budget";
 import { CHAPTER_FAILED_MARKER, estimateTokens, judgeArticle, mapPool, runArticlePipeline, shouldUsePipeline } from "../services/llm/pipeline";
+import { withProviderSwitchTracker, type ProviderName, type ProviderSwitchInfo } from "../services/llm";
 import { probeCapacity } from "../services/capacity";
 import { assertTurnstile } from "../services/turnstile";
 import { assertRateLimit } from "../services/rate-limit";
@@ -113,6 +114,11 @@ generateRoutes.post("/generate", async (c) => {
   const youtubeUrl = captionMode === "fixture" ? DEMO_URL : input.youtubeUrl?.trim() || DEMO_URL;
   const generationRequest = input.generationRequest?.trim() || "默认深度商业杂志风格";
 
+  // 后端兜底校验（防绕过前端）：非 fixture 必须能解析出合法 YouTube 视频 ID，否则不浪费配额、直接拒。
+  if (captionMode !== "fixture" && !parseVideoId(youtubeUrl)) {
+    return c.json({ error: { code: "invalid_request", message: "无效的 YouTube 链接，请检查后重试（或选『示例字幕』）。" } }, 400);
+  }
+
   let slotId: string | undefined; // 提到流外：start 申请、finally 释放、cancel（客户端断开）也能立刻释放
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -121,13 +127,27 @@ generateRoutes.post("/generate", async (c) => {
       let chars = 0;
       let markdown = "";
       let jobCreated = false;
+      let actualProvider: ProviderName = provider; // 起始 = 用户选；发生静默切换后会被改写，最终随 done 下发。
+      const switchHistory: ProviderSwitchInfo[] = [];
 
       const emit = async (type: Parameters<typeof events.write>[0], payload: Record<string, unknown>) => {
         const seq = events.write(type, payload);
         await contextStore.appendEvent(makeStoredEvent(jobId, seq, type, payload));
       };
 
+      // 降级透明化：LLM 层任意 fallback 触发 → 立刻 emit provider_switched + 累积。
+      // 用 AsyncLocalStorage 注入，整段生成核心都在它的作用域内（无须改任何 LLM 函数签名）。
+      const onProviderSwitch = (info: ProviderSwitchInfo) => {
+        switchHistory.push(info);
+        actualProvider = info.to;
+        // emit 是 async，但 LLM 内部回调不能 await——投递到 microtask 队列，错误吞掉不影响主流程。
+        Promise.resolve(emit("provider_switched", { ...info, actualProvider })).catch(() => undefined);
+      };
+
+      const runWithTracker = <T>(fn: () => Promise<T>): Promise<T> => withProviderSwitchTracker(onProviderSwitch, fn);
+
       try {
+        await runWithTracker(async () => {
         // 并发准入（饱和才排队）：没满立即过；满了在流里推「排队中第 N 位 · 预计 X」，等到空位再继续。
         if (willCallRealApi(provider, c.env)) {
           const admitted = await admitWithQueue(c.env, (info) => events.write("queue", info));
@@ -262,12 +282,9 @@ generateRoutes.post("/generate", async (c) => {
           );
         }
 
+        // 起始 usedModel = 用户选择；emit score 时再用 actualProvider 重算（包含降级后真值）。
         const usedModel =
-          provider === "deepseek"
-            ? "deepseek-chat"
-            : c.env.GEMINI_MODE === "real"
-              ? "Gemini（多模型自动择优）"
-              : "gemini (mock)";
+          provider === "deepseek" ? "deepseek-chat" : c.env.GEMINI_MODE === "real" ? "Gemini" : "gemini (mock)";
         const jobTitle = "title" in sourceAudit ? (sourceAudit.title ?? undefined) : undefined;
 
         await contextStore.createJob({
@@ -285,6 +302,16 @@ generateRoutes.post("/generate", async (c) => {
         // 存一份 job-meta（截断字幕 + 来源审计 + 视频信息）→ 历史/控制台右侧复刻工作台面板（非致命）。
         try {
           await contextStore.saveJobMeta(jobId, { transcriptPreview: transcriptPreview ?? "", sourceAudit, videoInfo });
+          // 存原始参数（已过 Turnstile）→ 供「Gemini 慢 → 切 DeepSeek」在计划未就绪时整篇换 provider 重生成。
+          await contextStore.saveGenParams(jobId, {
+            youtubeUrl,
+            generationRequest,
+            captionMode,
+            tone,
+            outputLang,
+            mode: input.mode,
+            lang: input.lang
+          });
         } catch {
           /* meta 落库失败不影响生成 */
         }
@@ -315,6 +342,7 @@ generateRoutes.post("/generate", async (c) => {
                 reason: profileView.reason
               }
             : null,
+          videoInfo, // 视频信息（标题/频道/时长/简介）→ 生成结果页右侧也能展示，与历史/控制台一致
           youtubeUrl,
           generationRequest
         });
@@ -359,7 +387,9 @@ generateRoutes.post("/generate", async (c) => {
             events.write("stage", { stage: "judge" });
             const score = await judgeArticle(markdown, normalizedRequirements, provider, c.env);
             // 透明化自检模型来源（含跨 provider 互备：gemini 没额度会自动用 deepseek 评）。
-            await emit("score", { ...score, model: usedModel } as unknown as Record<string, unknown>);
+            // 自检文案随实际 provider；发生过降级时显示真值（不再误导成「多模型自动择优」）。
+            const scoreModel = actualProvider === "deepseek" ? "deepseek-chat" : c.env.GEMINI_MODE === "real" ? "Gemini" : "gemini (mock)";
+            await emit("score", { ...score, model: scoreModel } as unknown as Record<string, unknown>);
           } catch {
             /* 评审失败不影响文章 */
           }
@@ -367,7 +397,8 @@ generateRoutes.post("/generate", async (c) => {
 
         // 降级感知：正文里含失败标记 → 告诉前端「部分章节失败」，可弹提示/引导重试（不再静默）。
         const failedSections = markdown.split(CHAPTER_FAILED_MARKER).length - 1;
-        await emit("done", { status: "completed", chars, articleTitle, degraded: failedSections > 0, failedSections });
+        // actualProvider：发生过静默切换则=新 provider；否则=用户选的。switchCount 让前端能区分「这次没切」vs「切了 N 次」。
+        await emit("done", { status: "completed", chars, articleTitle, degraded: failedSections > 0, failedSections, actualProvider, providerSwitchCount: switchHistory.length });
 
         // 报告完成后，用同一 provider **预生成全部章节 5W1H**（存库 + 边生成边下推）——
         // 用户点击即时展示、刷新/历史/控制台也带着，不再点一次等一次。在 done 之后做，不挡用户先读正文。
@@ -389,6 +420,7 @@ generateRoutes.post("/generate", async (c) => {
             }
           });
         }
+        }); // 闭合 runWithTracker
       } catch (error) {
         const appError = toAppError(error);
         if (jobCreated) {

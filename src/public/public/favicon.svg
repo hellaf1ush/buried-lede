@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
+  <defs>
+    <linearGradient id="ledeBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0" stop-color="#1c2a24"/>
+      <stop offset="1" stop-color="#0f1419"/>
+    </linearGradient>
+    <linearGradient id="ledeL" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0" stop-color="#5ef0b0"/>
+      <stop offset="1" stop-color="#2bb884"/>
+    </linearGradient>
+  </defs>
+  <rect x="3" y="3" width="42" height="42" rx="12" fill="url(#ledeBg)" stroke="#3ddc97" stroke-opacity="0.5" stroke-width="1.5"/>
+  <rect x="3.75" y="3.75" width="40.5" height="40.5" rx="11.25" fill="none" stroke="#ffffff" stroke-opacity="0.06"/>
+  <text x="24" y="35" text-anchor="middle" font-family="Georgia,'Noto Serif SC','Times New Roman',serif" font-size="31" font-weight="700" fill="url(#ledeL)">L</text>
+</svg>

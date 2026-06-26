@@ -150,3 +150,24 @@ export function loadTurnstileScript(): Promise<void> {
   });
   return turnstileScriptPromise;
 }
+
+// 校验输入能否解析出 YouTube 视频 ID（与后端 src/services/transcript/video-id.ts 规则一致）。
+// 用于在「乱输入也能点生成」前拦下来——非法 URL 不进流程。
+export function parseYoutubeVideoId(input: string): string | null {
+  const t = input.trim();
+  const norm = (v: string) => (/^[a-zA-Z0-9_-]{11}$/.test(v.trim()) ? v.trim() : null);
+  if (/^[a-zA-Z0-9_-]{11}$/.test(t)) return t;
+  try {
+    const url = new URL(t);
+    const host = url.hostname.replace(/^www\./, "");
+    if (host === "youtu.be") return norm(url.pathname.slice(1));
+    if (host === "youtube.com" || host === "m.youtube.com" || host === "music.youtube.com") {
+      if (url.pathname === "/watch") return norm(url.searchParams.get("v") ?? "");
+      if (url.pathname.startsWith("/shorts/")) return norm(url.pathname.split("/")[2] ?? "");
+      if (url.pathname.startsWith("/embed/")) return norm(url.pathname.split("/")[2] ?? "");
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}

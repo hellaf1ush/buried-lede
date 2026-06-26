@@ -1,5 +1,6 @@
 import type { Env } from "../../env";
 import { probeCapacity } from "../capacity";
+import { acquireLlmGlobal, releaseLlmGlobal } from "../concurrency";
 import type { FiveWOneH } from "../../schemas/five-w-one-h";
 import { toAppError } from "../../utils/errors";
 import {
@@ -17,8 +18,10 @@ import {
   geminiStreamText
 } from "./gemini";
 import type { ArticleInput, FiveWOneHContext, ProviderName, ToneLevel, YouTubeVideoArticleInput } from "./prompts";
+import { notifyProviderSwitch } from "./switch-tracker";
 
 export type { ArticleInput, FiveWOneHContext, ProviderName, ToneLevel, YouTubeVideoArticleInput };
+export { withProviderSwitchTracker, type ProviderSwitchInfo } from "./switch-tracker";
 
 const PROVIDERS: ProviderName[] = ["gemini", "deepseek"];
 
@@ -31,11 +34,16 @@ const PROVIDERS: ProviderName[] = ["gemini", "deepseek"];
 // 某模型打满会自动降级到下一个，配合 key 轮转 + 跨 provider 互备兜底。仍可用 LLM_MAX_INFLIGHT 环境变量按额度调。
 // 不写死：由 probeCapacity 按「探测核数 + env 覆盖」推导，并受 6 连接硬限约束（见 capacity.ts）。
 let LLM_MAX_INFLIGHT = 5;
+// 全局在途 LLM 调用上限（跨所有生成/isolate，由 DO 统一计数）——解决「单 isolate 信号量限不住
+// 多生成跨 isolate 叠加打爆 provider RPM」。默认 6，env `LLM_GLOBAL_MAX` 可调。
+let LLM_GLOBAL_CAP = 6;
 let llmConfigured = false;
 function configureLlm(env: Env): void {
   if (llmConfigured) return;
   llmConfigured = true;
   LLM_MAX_INFLIGHT = probeCapacity(env).llmConcurrency;
+  const g = Number(env.LLM_GLOBAL_MAX);
+  if (Number.isFinite(g) && g >= 1) LLM_GLOBAL_CAP = Math.floor(g);
 }
 
 let llmInflight = 0;
@@ -55,21 +63,27 @@ function releaseLlmSlot(): void {
   else llmInflight -= 1;
 }
 
-async function withLlmSlot<T>(fn: () => Promise<T>): Promise<T> {
+// 本地快闸（isolate 信号量）+ 全局闸（DO，跨 isolate）双层：前者低延迟、后者真正限住全局并发。
+// 全局闸 fail-open（DO 不可用/等超时不卡死生成）。
+async function withLlmSlot<T>(env: Env, fn: () => Promise<T>): Promise<T> {
   await acquireLlmSlot();
+  const gid = await acquireLlmGlobal(env, LLM_GLOBAL_CAP);
   try {
     return await fn();
   } finally {
     releaseLlmSlot();
+    await releaseLlmGlobal(env, gid);
   }
 }
 
-async function* streamWithLlmSlot(make: () => AsyncGenerator<string>): AsyncGenerator<string> {
+async function* streamWithLlmSlot(env: Env, make: () => AsyncGenerator<string>): AsyncGenerator<string> {
   await acquireLlmSlot();
+  const gid = await acquireLlmGlobal(env, LLM_GLOBAL_CAP);
   try {
     yield* make();
   } finally {
     releaseLlmSlot();
+    await releaseLlmGlobal(env, gid);
   }
 }
 
@@ -102,6 +116,7 @@ export function resolveProviderName(requested: string | undefined, env: Env): Pr
 export async function* streamArticle(provider: ProviderName, input: ArticleInput, env: Env): AsyncGenerator<string> {
   configureLlm(env);
   await acquireLlmSlot();
+  const gid = await acquireLlmGlobal(env, LLM_GLOBAL_CAP);
   try {
     if (provider === "deepseek") {
       yield* deepseekStreamArticle(input, env);
@@ -117,6 +132,7 @@ export async function* streamArticle(provider: ProviderName, input: ArticleInput
     } catch (error) {
       const appError = toAppError(error);
       if (!emitted && appError.code === "gemini_rate_limited" && deepseekAvailable(env)) {
+        notifyProviderSwitch({ at: "article", from: "gemini", to: "deepseek", reason: "gemini_rate_limited" });
         yield* deepseekStreamArticle(input, env);
         return;
       }
@@ -124,6 +140,7 @@ export async function* streamArticle(provider: ProviderName, input: ArticleInput
     }
   } finally {
     releaseLlmSlot();
+    await releaseLlmGlobal(env, gid);
   }
 }
 
@@ -148,13 +165,14 @@ export function generateJson(
   env: Env
 ): Promise<unknown> {
   configureLlm(env);
-  return withLlmSlot(async () => {
+  return withLlmSlot(env, async () => {
     if (provider === "deepseek") return deepseekGenerateJson(system, userContent, temperature, env);
     try {
       return await geminiGenerateJson(system, userContent, schema, temperature, env);
     } catch (error) {
       const appError = toAppError(error);
       if (appError.code === "gemini_rate_limited" && deepseekAvailable(env)) {
+        notifyProviderSwitch({ at: "json", from: "gemini", to: "deepseek", reason: "gemini_rate_limited" });
         return deepseekGenerateJson(system, userContent, temperature, env);
       }
       throw appError;
@@ -183,6 +201,7 @@ async function* streamTextWithFailover(
     const appError = toAppError(error);
     // 仅在「尚未吐出任何 token」时切换，避免污染半段正文。
     if (!emitted && appError.code === "gemini_rate_limited" && deepseekAvailable(env)) {
+      notifyProviderSwitch({ at: "stream-text", from: "gemini", to: "deepseek", reason: "gemini_rate_limited" });
       yield* deepseekStreamText(system, userContent, temperature, env);
       return;
     }
@@ -198,7 +217,7 @@ export function streamText(
   env: Env
 ): AsyncGenerator<string> {
   configureLlm(env);
-  return streamWithLlmSlot(() => streamTextWithFailover(provider, system, userContent, temperature, env));
+  return streamWithLlmSlot(env, () => streamTextWithFailover(provider, system, userContent, temperature, env));
 }
 
 export async function generateFiveWOneH(
@@ -208,13 +227,14 @@ export async function generateFiveWOneH(
   env: Env
 ): Promise<FiveWOneH> {
   configureLlm(env);
-  return withLlmSlot(async () => {
+  return withLlmSlot(env, async () => {
     if (provider === "deepseek") return deepseekGenerateFiveWOneH(context, tone, env);
     try {
       return await geminiGenerateFiveWOneH(context, tone, env);
     } catch (error) {
       const appError = toAppError(error);
       if (appError.code === "gemini_rate_limited" && deepseekAvailable(env)) {
+        notifyProviderSwitch({ at: "fivewoneh", from: "gemini", to: "deepseek", reason: "gemini_rate_limited" });
         return deepseekGenerateFiveWOneH(context, tone, env);
       }
       throw appError;

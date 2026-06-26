@@ -2,18 +2,9 @@ import { useState } from "preact/hooks";
 import type { FiveWOneH, HistoryEntry, JobSnapshot, Notify } from "../types";
 import { loadHistory, parseSourceAudit, removeHistory } from "../lib";
 import { Icon } from "../Icon";
-import { SideAudit, SideFiveW, SideTranscript } from "./reading";
+import { SideAudit, SideFiveW, SideTranscript, SideVideoInfo } from "./reading";
 import { markdownToSafeHtml } from "../../utils/sanitize";
 
-// 时长秒数 → h:mm:ss / m:ss
-function fmtDuration(sec: number | null): string | null {
-  if (!sec || sec <= 0) return null;
-  const s = Math.round(sec);
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const ss = s % 60;
-  return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${String(ss).padStart(2, "0")}` : `${m}:${String(ss).padStart(2, "0")}`;
-}
 
 // 历史报告页（公开态）：记录存本浏览器 localStorage，正文 + 章节 + 元信息按 jobId 从快照接口拉取；
 // 章节 5W1H 点开时按 jobId+sectionId 现取（服务端从本次生成上下文出，不重传全文）——与工作台一致。
@@ -160,22 +151,11 @@ export function HistoryPage({ notify, onOpenWorkspace, onOpenConsole }: { notify
                 <div className="dRow"><Icon name="caption" /><span className="k">字幕来源</span><span className="v">{prettySource(snapshot.transcriptSource)}</span></div>
                 <div className="dRow"><Icon name="storage" /><span className="k">生成时间</span><span className="v">{snapshot.createdAt ? fmt(new Date(snapshot.createdAt).getTime()) : "—"}</span></div>
               </div>
-              {/* 视频信息（标题/频道/时长/简介）——与工作台一致，历史也带着 */}
-              {snapshot.videoInfo && (snapshot.videoInfo.title || snapshot.videoInfo.channel || snapshot.videoInfo.description) && (
-                <div className="sideCard quiet">
-                  <div className="sideHead">
-                    <h3>视频信息</h3>
-                    {fmtDuration(snapshot.videoInfo.durationSeconds) && <span className="badge">{fmtDuration(snapshot.videoInfo.durationSeconds)}</span>}
-                  </div>
-                  {snapshot.videoInfo.title && <div className="dRow"><Icon name="doc" /><span className="k">标题</span><span className="v">{snapshot.videoInfo.title}</span></div>}
-                  {snapshot.videoInfo.channel && <div className="dRow"><Icon name="spark" /><span className="k">频道</span><span className="v">{snapshot.videoInfo.channel}</span></div>}
-                  {snapshot.videoInfo.description && <pre className="videoDesc">{snapshot.videoInfo.description}</pre>}
-                </div>
-              )}
-              {/* 来源审计 + 字幕原文：复用工作台的两块面板 */}
+              {/* 统一顺序（与生成结果页一致）：5W1H → 视频信息 → 来源审计 → 字幕原文 */}
+              <SideFiveW sections={snapshot.sections} summaries={summaries} summaryStatus={summaryStatus} fivewOpen={fivewOpen} onToggle={toggleFiveW} onRetry={fetchFiveW} />
+              <SideVideoInfo info={snapshot.videoInfo ?? null} />
               {parseSourceAudit(snapshot.sourceAudit) && <SideAudit source={parseSourceAudit(snapshot.sourceAudit)} />}
               {snapshot.transcriptPreview && <SideTranscript preview={snapshot.transcriptPreview} segmentCount={null} />}
-              <SideFiveW sections={snapshot.sections} summaries={summaries} summaryStatus={summaryStatus} fivewOpen={fivewOpen} onToggle={toggleFiveW} onRetry={fetchFiveW} />
             </div>
           )}
         </div>

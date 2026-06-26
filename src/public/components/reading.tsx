@@ -1,10 +1,10 @@
 import { useEffect, useRef } from "preact/hooks";
-import type { ContentProfileView, ContentSourceAudit, FiveWOneH, GenSpecView, NormalizedRequirementsView, Notify, SectionSummary } from "../types";
+import type { ContentProfileView, ContentSourceAudit, FiveWOneH, GenLive, GenSpecView, JobVideoInfo, NormalizedRequirementsView, Notify, SectionSummary } from "../types";
 import { formatMethod, formatTransport, routeTierLabel } from "../lib";
 import { Icon } from "../Icon";
 import { markdownToSafeHtml } from "../../utils/sanitize";
 
-export function Studio({ markdown, status, jobId, working, notify, onNew }: { markdown: string; status: string; jobId: string | null; working: boolean; notify: Notify; onNew: () => void }) {
+export function Studio({ markdown, status, jobId, working, live, notify, onNew }: { markdown: string; status: string; jobId: string | null; working: boolean; live?: GenLive | null; notify: Notify; onNew: () => void }) {
   const scrollRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -57,13 +57,22 @@ export function Studio({ markdown, status, jobId, working, notify, onNew }: { ma
             <>
               <div dangerouslySetInnerHTML={{ __html: markdownToSafeHtml(markdown) }} />
               {working && <span className="streamCursor" aria-label="生成中" />}
+              {working && live && live.tone !== "writing" && (
+                // 仅在「停顿」时浮出（思考/慢/重试）——写作中光标在动，已说明没卡死，不必加噪。
+                <span className={`streamStatus ${live.tone}`}>
+                  <span className="ssDots"><i /><i /><i /></span>
+                  {live.label}
+                  {live.chap && <span className="ssMeta"> · {live.chap}</span>}
+                  {live.etaText && <span className="ssMeta"> · {live.etaText}</span>}
+                </span>
+              )}
             </>
           ) : working ? (
             // 等待首字：动效占位（旋转 + 骨架行流光 + 光标），明确「在生成」而非卡死。
             <div className="paperGen">
               <div className="paperGenHead">
                 <span className="loadSpinner" />
-                <span>正在抓取字幕、理解与规划，马上开始逐字写作…</span>
+                <span>{live?.label ? `${live.label}，马上开始逐字写作…` : "正在抓取字幕、理解与规划，马上开始逐字写作…"}</span>
                 <span className="streamCursor" aria-label="生成中" />
               </div>
               <div className="genSkeleton">
@@ -232,6 +241,9 @@ export function SideUnderstanding({ requirements, profile, genSpec, transcriptTo
           <div className="dRow"><Icon name="caption" /><span className="k">目标受众</span><span className="v">{genSpec.audience}</span></div>
           <div className="dRow"><Icon name="sequence" /><span className="k">约束条件</span><span className="v">{[genSpec.avoid.join("、"), `篇幅 ${genSpec.lengthHint}`].filter(Boolean).join(" · ") || "无"}</span></div>
           {genSpec.focusPoints.length > 0 && <div className="dRow"><Icon name="sequence" /><span className="k">侧重</span><span className="v">{genSpec.focusPoints.join("、")}</span></div>}
+          {genSpec.constraints && genSpec.constraints.length > 0 && (
+            <div className="dRow"><Icon name="lock" /><span className="k">硬约束</span><span className="v">{genSpec.constraints.join("； ")}</span></div>
+          )}
         </>
       )}
       {profile && (
@@ -250,12 +262,42 @@ export function SideUnderstanding({ requirements, profile, genSpec, transcriptTo
 
 export function SideTranscript({ preview, segmentCount }: { preview: string; segmentCount: number | null }) {
   return (
-    <div className="sideCard quiet grow">
+    <div className="sideCard quiet">
       <div className="sideHead">
         <h3>字幕原文</h3>
         <span className="badge">{segmentCount != null ? `${segmentCount} 段` : `${preview.length} 字`}</span>
       </div>
       <pre className="transcriptPrev">{preview}</pre>
+    </div>
+  );
+}
+
+// 视频信息（标题/频道/时长/简介）：工作台 / 历史 / 控制台三处共用同一组件，布局一致。
+function fmtDuration(sec: number | null | undefined): string | null {
+  if (!sec || sec <= 0) return null;
+  const s = Math.round(sec);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const ss = s % 60;
+  return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${String(ss).padStart(2, "0")}` : `${m}:${String(ss).padStart(2, "0")}`;
+}
+
+export function SideVideoInfo({ info }: { info: JobVideoInfo | null }) {
+  if (!info || (!info.title && !info.channel && !info.description)) return null;
+  const dur = fmtDuration(info.durationSeconds);
+  return (
+    <div className="sideCard quiet">
+      <div className="sideHead">
+        <h3>视频信息</h3>
+        {dur && <span className="badge">{dur}</span>}
+      </div>
+      {info.title && (
+        <div className="dRow"><Icon name="doc" /><span className="k">标题</span><span className="v">{info.title}</span></div>
+      )}
+      {info.channel && (
+        <div className="dRow"><Icon name="spark" /><span className="k">频道</span><span className="v">{info.channel}</span></div>
+      )}
+      {info.description && <pre className="videoDesc">{info.description}</pre>}
     </div>
   );
 }

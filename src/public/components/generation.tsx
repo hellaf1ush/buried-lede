@@ -1,6 +1,6 @@
 import { Fragment } from "preact";
 import type { ComponentChildren } from "preact";
-import type { AppErrorView, ArticleScore, CaptionMode, ContentSourceAudit, LlmProvider, PipelineStage, ProviderAttempt, SavedPartial, ToneLevel } from "../types";
+import type { AppErrorView, ArticleScore, CaptionMode, ContentSourceAudit, GenLive, LlmProvider, PipelineStage, ProviderAttempt, SavedPartial, ToneLevel } from "../types";
 import { canDowngradeError, TIMELINE, WRITE_IDX } from "../constants";
 import { clampPct, formatMethod, formatTransport, routeTierLabel, useElapsed } from "../lib";
 import { Icon } from "../Icon";
@@ -188,8 +188,14 @@ export function TimelineStep(props: {
   );
 }
 
-export function ProgressStrip({ stepIndex, done, startedAt }: { stepIndex: number; done: boolean; startedAt: number | null }) {
+export function ProgressStrip({ stepIndex, done, startedAt, live, requested, actual }: { stepIndex: number; done: boolean; startedAt: number | null; live?: GenLive | null; requested?: string; actual?: string | null }) {
   const elapsed = useElapsed(startedAt, !done);
+  const detail = live ? [live.label, live.chap, live.etaText || `${elapsed}s`].filter(Boolean).join(" · ") : `逐段写作中… ${elapsed}s`;
+  // 常驻 model chip：实际 != 请求时显示「Gemini → DeepSeek」+ ⚠️ 角标；一致则只显示当前 model。
+  // 用户截图问题：toast 一闪而过、看完文章不知道 model 是否切换过——给一个**持久可见**的强感知。
+  const requestedLabel = requested === "deepseek" ? "DeepSeek" : requested === "gemini" ? "Gemini" : "";
+  const actualLabel = actual === "deepseek" ? "DeepSeek" : actual === "gemini" ? "Gemini" : "";
+  const switched = !!actualLabel && !!requestedLabel && actualLabel !== requestedLabel;
   return (
     <div className="progressStrip">
       <div className="stripSteps">
@@ -206,7 +212,12 @@ export function ProgressStrip({ stepIndex, done, startedAt }: { stepIndex: numbe
           );
         })}
       </div>
-      <span className="stripState">{done ? "✓ 完成" : `逐段写作中… ${elapsed}s`}</span>
+      {requestedLabel && (
+        <span className={switched ? "modelChip switched" : "modelChip"} title={switched ? `用户选 ${requestedLabel}，因限流自动切到 ${actualLabel}` : `当前 ${actualLabel || requestedLabel}`}>
+          {switched ? <>⚠️ {requestedLabel} → {actualLabel}</> : <>● {actualLabel || requestedLabel}</>}
+        </span>
+      )}
+      <span className={`stripState${live && live.tone !== "writing" ? " busy" : ""}`}>{done ? "✓ 完成" : detail}</span>
     </div>
   );
 }
@@ -247,6 +258,8 @@ export function ScoreStrip({ score, showSuggest, onToggleSuggest, onRegenerate, 
           <span className="scoreTitle">质量自检</span>
           <span className="scoreModel" title="自检模型（自评自写，仅作软信号；客观证据见 eval 评测台）">
             自检模型：{score.model ?? "—"} · 自评
+            {/* 自检模型与正文 model 一致是设计行为；这里只是回显，避免「我选了 DS 怎么显示 Gemini」的困惑——
+                差异化的强感知通过顶部常驻 modelChip 已经做了，这里维持简洁。 */}
           </span>
         </div>
         <div className="scoreMeters">

@@ -18,7 +18,7 @@ function genericPlan(items: ResumeItem[]): ResumePlan {
   return {
     kind: "generic",
     title: "标题",
-    spec: { taskType: "", style: "", audience: "", lengthHint: "适中", focusPoints: [], avoid: [], outputLanguage: "" },
+    spec: { taskType: "", style: "", audience: "", lengthHint: "适中", focusPoints: [], avoid: [], constraints: [], outputLanguage: "", format: "auto" },
     resolvedLang: "中文",
     provider: "gemini",
     tone: "balanced",
@@ -81,15 +81,17 @@ describe("writeFromPlan 断点续传", () => {
     expect(countGen(md)).toBe(0);
   });
 
-  it("onItem 钩子在每个（重新）生成的章节后触发，用于落库进度", async () => {
+  it("onItem 钩子按节流落库（每 SAVE_EVERY=4 章 / 失败章 / 末章触发）", async () => {
+    // 节流是 c1b1a8e 引入的：每章序列化整盘 ResumePlan 会 O(N²) GC churn，
+    // 节流后续传粒度≤4 章（可接受）→ done 章节直接跳过；pending/failed 章节攒到末章必触发。
     const persisted: number[] = [];
     const plan = genericPlan([
-      item({ heading: "一", status: "done", body: "A", bodyTail: "A" }),
-      item({ heading: "二", status: "pending" }),
-      item({ heading: "三", status: "pending" })
+      item({ heading: "一", status: "done", body: "A", bodyTail: "A" }), // done 不计入 sinceSave
+      item({ heading: "二", status: "pending" }), // sinceSave=1，未到 4
+      item({ heading: "三", status: "pending" }) // sinceSave=2，但 i === total-1 → 末章触发
     ]);
     await collect(writeFromPlan(plan, env, () => {}, { onItem: async (i) => void persisted.push(i) }));
 
-    expect(persisted).toEqual([1, 2]); // done 的 0 不触发；只对生成的章节落库
+    expect(persisted).toEqual([2]); // done 章节不触发；中间 pending 攒着；末章必触发
   });
 });

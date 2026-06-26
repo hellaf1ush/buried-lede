@@ -33,13 +33,14 @@ describe("Worker integration", () => {
         },
         body: JSON.stringify({ jobId: "job_1" })
       },
-      fakeEnv({ rateCount: "60" })
+      // summary 桶阈值已上调到 120/小时（对真人无感）—— current=120 才触发 429。
+      fakeEnv({ rateCount: "120" })
     );
 
     expect(response.status).toBe(429);
     const json = (await response.json()) as { error: { code: string; message: string } };
     expect(json.error.code).toBe("rate_limited");
-    expect(json.error.message).toContain("访问频率");
+    expect(json.error.message).toContain("操作过于频繁");
   });
 
   it("requires admin auth for global events", async () => {

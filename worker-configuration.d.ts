@@ -19,7 +19,8 @@ interface CloudflareBindings {
   // 统一用 DEEPSEEK_API_KEYS（JSON 字符串数组，如 ["sk-a","sk-b"]）。
   DEEPSEEK_API_KEYS?: string;
   // 并发/分段参数（均为「逃生舱」覆盖；不设则由 probeCapacity 按探测核数自适应推导，见 capacity.ts）。
-  LLM_MAX_INFLIGHT?: string; // 全局在途 LLM 调用并发上限
+  LLM_MAX_INFLIGHT?: string; // 单 isolate 在途 LLM 调用并发上限（本地快闸）
+  LLM_GLOBAL_MAX?: string; // 全局在途 LLM 调用上限（跨所有生成/isolate，DO 统一计数；默认 6）
   MAP_CONCURRENCY?: string; // 分片精读并发
   FANOUT_CONCURRENCY?: string; // 5W1H 等扇出并发
   SEGMENT_WALL_BUDGET_MS?: string; // 单次 invocation 跑多久就 checkpoint 交棒（超长视频分段）
